@@ -1,0 +1,9 @@
+/target/
+/bench/work/
+/dist/
+
+secrets.bin
+secrets.*.tmp
+translation.json
+translation.*.tmp
+hotkey.txt

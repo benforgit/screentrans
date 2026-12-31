@@ -1,0 +1,73 @@
+name: Windows capture and OCR
+on:
+  workflow_dispatch:
+    inputs:
+      benchmark:
+        description: Run the OCR comparison as well
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install paddlepaddle==3.3.1 paddle2onnx==2.1.0 onnx==1.17.0 pyyaml==6.0.5 onnxruntime==1.32.0
+      - run: python bench/prepare.py --v6-only
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v6-small-models
+          retention-days: 1
+          path: |
+            bench/work/*_cpu.onnx
+            bench/work/PP-OCRv6_small_*.json
+          if-no-files-found: error
+  test:
+    needs: export
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --release --all-targets
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - uses: actions/download-artifact@v4
+        with:
+          name: v6-small-models
+          path: bench/work
+      - run: python packaging/windows.py
+      - run: python -m pip install pillow
+      - name: Test the portable program from a separate working directory
+        run: python bench/windows_capture.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScreenTrans-Windows-x64
+          path: dist/ScreenTrans/
+          if-no-files-found: error
+      - name: Install OCR benchmark dependencies
+        if: inputs.benchmark
+        run: python -m pip install onnxruntime==1.32.0 psutil==7.2.2 rapidfuzz==4.0.1
+      - name: Compare CPU memory allocation on identical PNG files
+        if: inputs.benchmark
+        shell: pwsh
+        run: |
+          $env:ORT_DYLIB_PATH = python -c "import importlib.util,pathlib; print(pathlib.Path(importlib.util.find_spec('onnxruntime').origin).parent/'capi'/'onnxruntime.dll')"
+          if (!(Test-Path $env:ORT_DYLIB_PATH)) { throw "Missing ONNX Runtime" }
+          python bench/allocator.py
+      - uses: actions/upload-artifact@v4
+        if: inputs.benchmark
+        with:
+          name: Windows-OCR-metrics
+          path: bench/results/allocator-Windows.json
+          if-no-files-found: error

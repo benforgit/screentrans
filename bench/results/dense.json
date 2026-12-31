@@ -1,0 +1,39 @@
+{
+  "reference": "Choose a destination folder.\nYour files will be saved here.\nThe connection timed out.\nTry again in a few minutes.\nPress Enter to confirm your choice.\nPress Escape to cancel.\nA new version is available.\nRestart to apply the update.\nMemory usage depends on image size.\nLarger images take longer to process.",
+  "PP-OCRv5_mobile": {
+    "actual": "Choose a destination folder.\nYour files will be saved here.\nThe connection timed out.\nTry again in a few minutes.\nPress\nEnter to confirm your choice.\nPress\nEscape to cancel.\nA new version is available.\nRestart to apply the update.\nMemory usage depends on image size.\nLarger images take longer to process.",
+    "edits": 2,
+    "ms": [
+      874.949,
+      679.481,
+      671.58,
+      721.828,
+      895.7,
+      1064.406,
+      727.088,
+      637.315,
+      917.775,
+      682.687
+    ],
+    "median_ms": 724.458,
+    "peak_mib": 305.3671875
+  },
+  "PP-OCRv6_small": {
+    "actual": "Choose a destination folder.\nYour files will be saved here.\nThe connection timed out.\nTry again in a few minutes.\nPress Enter to confirm your choice.\nPress Escape to cancel.\nA new version is available.\nRestart to apply the update.\nMemory usage depends on image size.\nLarger images take longer to process.",
+    "edits": 0,
+    "ms": [
+      901.629,
+      766.667,
+      938.051,
+      798.456,
+      754.534,
+      712.177,
+      710.276,
+      1135.238,
+      1125.515,
+      857.342
+    ],
+    "median_ms": 827.899,
+    "peak_mib": 301.79296875
+  }
+}
