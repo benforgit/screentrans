@@ -6,6 +6,24 @@ use screentrans_ocr::translation::{
 use windows_sys::Win32::UI::Controls::{EM_EMPTYUNDOBUFFER, EM_SETLIMITTEXT};
 use zeroize::Zeroizing;
 
+const GENERAL: i32 = 240;
+const API: i32 = 241;
+const SHORTCUT: i32 = 242;
+const LABEL_KEY: i32 = 243;
+const STORAGE: i32 = 244;
+const STORE_LABEL: i32 = 245;
+const HEADING: i32 = 246;
+const WELCOME: i32 = 247;
+const TRY: i32 = 248;
+const SETUP: i32 = 249;
+const INTRO: i32 = 250;
+const CHANGE: i32 = 251;
+const UPDATE: i32 = 252;
+const DEFAULTS: i32 = 253;
+const INSERT_SRC: i32 = 254;
+const INSERT_DST: i32 = 255;
+const BACK: i32 = 256;
+const DESCRIPTION: i32 = 257;
 const ADDRESS: i32 = 201;
 const MODEL: i32 = 202;
 const TOKEN: i32 = 203;
@@ -44,6 +62,7 @@ const HINT: i32 = 238;
 const SEND: i32 = 239;
 thread_local! {
     static PROMPTED:Cell<bool>=const{Cell::new(false)};
+    static SECTION:Cell<i32>=const{Cell::new(ADDRESS)};
     static QUICK:Cell<bool>=const{Cell::new(false)};
     static PENDING:RefCell<Option<(u64,String)>>=const{RefCell::new(None)};
 }
@@ -126,7 +145,8 @@ fn busy() -> bool {
 unsafe fn freeze(hwnd: HWND, on: bool) {
     for id in [
         SECURITY, PAGE, APPLY, TEST, DISABLE, UNLOCK, SAVE, RESET, CURRENT, NEW, CONFIRM, IDLE,
-        SEND,
+        SEND, GENERAL, API, SHORTCUT, STORAGE, CHANGE, UPDATE, BACK, TOKEN, ADDRESS, MODEL, TARGET,
+        AUTO, TEMP, MODE, PROMPT, DEFAULTS, INSERT_SRC, INSERT_DST,
     ] {
         EnableWindow(GetDlgItem(hwnd, id), (!on) as i32);
     }
@@ -136,13 +156,25 @@ unsafe fn begin(hwnd: HWND, save: bool) -> Outcome<()> {
     let prefs = preferences(hwnd)?;
     let secret = |id| Zeroizing::new(control_text(GetDlgItem(hwnd, id)));
     let current = secret(CURRENT);
-    let new = secret(NEW);
+    let new = if SECTION.get() == UPDATE {
+        if secret(TOKEN).is_empty() {
+            return Err("请填写新 API Token");
+        }
+        current.clone()
+    } else {
+        secret(NEW)
+    };
     let api = if save {
-        if new.as_str() != secret(CONFIRM).as_str() {
+        if SECTION.get() != UPDATE && new.as_str() != secret(CONFIRM).as_str() {
             return Err("两次输入的新主密码不一致");
         }
         if stored() {
-            Some(Service::new(prefs.clone(), secret(TOKEN))?)
+            let token = if SECTION.get() == CHANGE {
+                Zeroizing::new(String::new())
+            } else {
+                secret(TOKEN)
+            };
+            Some(Service::new(prefs.clone(), token)?)
         } else {
             Some(make_service(hwnd, true)?)
         }
@@ -258,6 +290,12 @@ unsafe fn wipe(hwnd: HWND) {
     }
 }
 unsafe fn close(hwnd: HWND) {
+    if welcoming()
+        && let Some(p) = config()
+    {
+        let _ = std::fs::write(p, [KEY.get()]);
+    }
+    SECTION.set(ADDRESS);
     QUICK.set(false);
     PENDING.set(None);
     KillTimer(hwnd, 2);
@@ -276,7 +314,7 @@ unsafe fn preferences(hwnd: HWND) -> Outcome<Preferences> {
         .parse::<u16>()
         .ok()
         .filter(|n| (1..=1440).contains(n))
-        .ok_or("请在主密码页设置 1–1440 分钟的空闲时间")?;
+        .ok_or("请在安全与凭据页设置 1–1440 分钟的空闲时间")?;
     let prefs = Preferences {
         idle_minutes,
         advanced: Advanced {
@@ -307,7 +345,7 @@ unsafe fn make_service(hwnd: HWND, saving: bool) -> Outcome<Service> {
         return Err("更换接口前请先重置已保存的凭据");
     }
     if !saving && key.is_empty() && stored() {
-        return Err("请在主密码页解锁，或输入本次使用的 Token");
+        return Err("请在安全与凭据页解锁，或输入本次使用的 Token");
     }
     Service::new(prefs, key)
 }
@@ -326,64 +364,219 @@ unsafe fn apply(hwnd: HWND, api: Service) {
 }
 
 unsafe fn page(hwnd: HWND, which: i32) {
-    let secure = which == SECURITY;
-    for id in ADDRESS..=SEND {
-        let visible = match id {
-            ADDRESS..=AUTO | KEY_LABEL..=215 => which == ADDRESS,
-            TEMP..=223 => which == PAGE,
-            CURRENT..=HINT => secure,
-            SEND => false,
-            TEST | DISABLE | APPLY => !secure,
-            _ => continue,
-        };
-        ShowWindow(
-            GetDlgItem(hwnd, id),
-            if visible { SW_SHOW } else { SW_HIDE },
-        );
+    let last = SECTION.replace(which);
+    let exists = stored();
+    if last != which {
+        for id in [CURRENT, NEW, CONFIRM] {
+            set(hwnd, id, "");
+            SendMessageW(GetDlgItem(hwnd, id), EM_EMPTYUNDOBUFFER, 0, 0);
+        }
     }
+    let secure = matches!(which, SECURITY | CHANGE | UPDATE);
+    let compact = QUICK.get() || which == WELCOME;
+    let title = match which {
+        GENERAL => "常规设置",
+        PAGE => "模型与提示词",
+        SECURITY => "安全与凭据",
+        CHANGE if exists => "修改主密码",
+        CHANGE => "设置主密码",
+        UPDATE => "更新 API Token",
+        WELCOME => "随时框选，提取屏幕文字",
+        _ => "翻译服务",
+    };
+    set(hwnd, HEADING, title);
+    set(hwnd, INFO, "");
     set(
         hwnd,
-        PAGE,
-        if which == PAGE {
-            "返回接口"
-        } else {
-            "高级设置"
+        DEST,
+        &format!("发送地址  ·  {}", control_text(GetDlgItem(hwnd, ADDRESS))),
+    );
+    set(
+        hwnd,
+        HINT,
+        match which {
+            SECURITY if exists => "凭据已加密保存。重置只删除本地密文，服务商的密钥仍然有效。",
+            SECURITY => "尚未保存凭据。先在翻译服务中填写接口和 Token，再设置主密码。",
+            CHANGE => "至少 8 个字符。主密码无法找回，忘记后需重置凭据并重新填写密钥。",
+            UPDATE => "使用当前主密码重新加密。要更换接口，请先重置凭据。",
+            _ => "",
         },
     );
-    set(hwnd, SECURITY, if secure { "返回接口" } else { "主密码" });
-    if secure {
-        let exists = stored();
-        set(
-            hwnd,
-            DEST,
-            &format!("发送地址  ·  {}", control_text(GetDlgItem(hwnd, ADDRESS))),
-        );
-        for id in [CURRENT, UNLOCK, RESET] {
-            EnableWindow(GetDlgItem(hwnd, id), exists as i32);
+    set(
+        hwnd,
+        SAVE,
+        if which == UPDATE {
+            "更新并保存"
+        } else {
+            "加密保存并应用"
+        },
+    );
+    set(
+        hwnd,
+        CHANGE,
+        if exists {
+            "修改主密码…"
+        } else {
+            "设置主密码…"
+        },
+    );
+    set(
+        hwnd,
+        DISABLE,
+        if secure {
+            "立即锁定"
+        } else {
+            "停用并锁定"
+        },
+    );
+    set(
+        hwnd,
+        APPLY,
+        if encrypted(hwnd) {
+            "下一步…"
+        } else {
+            "应用设置"
+        },
+    );
+    for id in ADDRESS..=DESCRIPTION {
+        let h = GetDlgItem(hwnd, id);
+        if h.is_null() {
+            continue;
         }
-        set(
-            hwnd,
-            HINT,
-            if exists {
-                "解锁仅填当前密码。改密或更新 Token 需验证当前密码。\r\n主密码无法找回，忘记后须重置并重新输入 Token。"
-            } else {
-                "先在接口页填 Token，再输入两次新密码（至少 8 个字符）。\r\n主密码无法找回。仅本次使用请返回接口并点击应用设置。"
-            },
-        );
-        set(
-            hwnd,
-            INFO,
-            if exists {
-                "已保存凭据。解锁后请手动确认当前翻译。"
-            } else {
-                "尚未保存凭据。"
-            },
-        );
-        SetFocus(GetDlgItem(hwnd, if exists { CURRENT } else { NEW }));
-    } else {
-        set(hwnd, INFO, "应用设置不写入 Token。长期保存请点主密码。");
-        SetFocus(GetDlgItem(hwnd, if which == PAGE { TEMP } else { ADDRESS }));
+        let visible = if which == WELCOME {
+            matches!(id, HEADING | INTRO | TRY | SETUP)
+        } else if QUICK.get() {
+            matches!(
+                id,
+                DEST | 234 | CURRENT | INFO | SEND | UNLOCK | CANCEL_FORM
+            )
+        } else {
+            match id {
+                GENERAL | API | PAGE | SECURITY | LOG | HEADING | CANCEL_FORM | INFO => true,
+                SHORTCUT | LABEL_KEY | TARGET | 214 | AUTO | DESCRIPTION => which == GENERAL,
+                ADDRESS | MODEL | 212 | 213 | STORE_LABEL | STORAGE | 215 => which == ADDRESS,
+                KEY_LABEL | TOKEN => matches!(which, ADDRESS | UPDATE),
+                TEMP..=223 | DEFAULTS | INSERT_SRC | INSERT_DST => which == PAGE,
+                TEST => matches!(which, ADDRESS | PAGE),
+                DISABLE => matches!(which, ADDRESS | SECURITY),
+                APPLY => matches!(which, GENERAL | PAGE | ADDRESS | SECURITY),
+                CURRENT | 234 => secure && exists,
+                NEW | CONFIRM | 235 | 236 => which == CHANGE,
+                DEST | HINT => secure,
+                IDLE | 237 | CHANGE => which == SECURITY,
+                RESET | UNLOCK | UPDATE => which == SECURITY && exists,
+                SAVE | BACK => matches!(which, CHANGE | UPDATE),
+                _ => false,
+            }
+        };
+        ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
     }
+    if !compact {
+        if which == UPDATE {
+            set(hwnd, KEY_LABEL, "新 API Token");
+        } else if which == ADDRESS {
+            set(
+                hwnd,
+                KEY_LABEL,
+                if service().is_some_and(|s| s.has_token()) {
+                    "API Token  ·  留空沿用当前密钥，仅限相同地址"
+                } else {
+                    "API Token  ·  只填密钥，不含 Bearer 前缀"
+                },
+            );
+        }
+        if which == SECURITY && exists {
+            set(
+                hwnd,
+                INFO,
+                if locked() {
+                    "已锁定，请输入当前主密码解锁。"
+                } else {
+                    "已解锁"
+                },
+            );
+        }
+        layout(hwnd);
+        let focus = match which {
+            GENERAL => SHORTCUT,
+            PAGE => TEMP,
+            SECURITY if !exists => IDLE,
+            CHANGE if !exists => NEW,
+            SECURITY | CHANGE | UPDATE => CURRENT,
+            _ => ADDRESS,
+        };
+        SetFocus(GetDlgItem(hwnd, focus));
+    }
+    InvalidateRect(hwnd, null(), 1);
+}
+unsafe fn encrypted(hwnd: HWND) -> bool {
+    SendMessageW(GetDlgItem(hwnd, STORAGE), CB_GETCURSEL, 0, 0) == 1
+}
+unsafe fn save_shortcut(hwnd: HWND) -> bool {
+    let index = SendMessageW(GetDlgItem(hwnd, SHORTCUT), CB_GETCURSEL, 0, 0);
+    let Some(&key) = b"QSW".get(index as usize) else {
+        return true;
+    };
+    if key == KEY.get() {
+        return true;
+    }
+    if !register(HOST.get(), key) {
+        set(hwnd, INFO, "快捷键已被占用，请选择其他组合。");
+        return false;
+    }
+    if config().is_none_or(|p| std::fs::write(p, [key]).is_err()) {
+        warn("程序目录不可写，快捷键仅在本次运行中生效。");
+    }
+    true
+}
+pub(super) fn welcoming() -> bool {
+    SECTION.get() == WELCOME
+}
+pub(super) unsafe fn welcome() {
+    dismiss_welcome();
+    show(false);
+    let hwnd = WINDOW.get();
+    if hwnd.is_null() {
+        return;
+    }
+    page(hwnd, WELCOME);
+    SetWindowTextW(hwnd, w!("欢迎使用 ScreenTrans"));
+    resize(hwnd, 470, 246);
+    layout(hwnd);
+    SetFocus(GetDlgItem(hwnd, TRY));
+}
+unsafe fn resize(hwnd: HWND, width: i32, height: i32) {
+    let dpi = GetDpiForWindow(hwnd);
+    let mut r = RECT {
+        right: width * dpi as i32 / 96,
+        bottom: height * dpi as i32 / 96,
+        ..Default::default()
+    };
+    AdjustWindowRectExForDpi(&mut r, WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, 0, 0, dpi);
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let anchor = if IsWindowVisible(VIEW.get()) != 0 {
+        VIEW.get()
+    } else {
+        hwnd
+    };
+    GetMonitorInfoW(
+        MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST),
+        &mut monitor,
+    );
+    let a = monitor.rcWork;
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        a.left + (a.right - a.left - w).max(0) / 2,
+        a.top + (a.bottom - a.top - h).max(0) / 2,
+        w,
+        h,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 unsafe fn action(hwnd: HWND, id: i32) {
@@ -397,15 +590,35 @@ unsafe fn action(hwnd: HWND, id: i32) {
         return;
     }
     match id {
-        PAGE | SECURITY => {
-            let first = if id == PAGE { TEMP } else { CURRENT };
-            page(
-                hwnd,
-                if IsWindowVisible(GetDlgItem(hwnd, first)) == 0 {
-                    id
+        TRY => {
+            close(hwnd);
+            PostMessageW(HOST.get(), START, 0, 0);
+        }
+        SETUP => {
+            close(hwnd);
+            open();
+        }
+        GENERAL | PAGE | SECURITY | CHANGE | UPDATE => page(hwnd, id),
+        API => page(hwnd, ADDRESS),
+        BACK => page(hwnd, SECURITY),
+        DEFAULTS => {
+            set(hwnd, TEMP, "");
+            set(hwnd, PROMPT, "");
+            SendMessageW(GetDlgItem(hwnd, MODE), CB_SETCURSEL, 0, 0);
+        }
+        INSERT_SRC | INSERT_DST => {
+            let edit = GetDlgItem(hwnd, PROMPT);
+            SetFocus(edit);
+            SendMessageW(
+                edit,
+                windows_sys::Win32::UI::Controls::EM_REPLACESEL,
+                1,
+                wide(if id == INSERT_SRC {
+                    "{source}"
                 } else {
-                    ADDRESS
-                },
+                    "{target}"
+                })
+                .as_ptr() as isize,
             );
         }
         SAVE | UNLOCK | SEND => {
@@ -420,6 +633,9 @@ unsafe fn action(hwnd: HWND, id: i32) {
                 PENDING.set(Some(snapshot));
             } else {
                 PENDING.set(None);
+            }
+            if id != SEND && !QUICK.get() && !save_shortcut(hwnd) {
+                return;
             }
             let result = begin(hwnd, id == SAVE);
             for field in [CURRENT, NEW, CONFIRM] {
@@ -436,6 +652,42 @@ unsafe fn action(hwnd: HWND, id: i32) {
         CANCEL_FORM => close(hwnd),
         DISABLE => lock(),
         TEST | APPLY => {
+            if id == APPLY {
+                if !save_shortcut(hwnd) {
+                    return;
+                }
+                if encrypted(hwnd) {
+                    page(hwnd, if stored() { UPDATE } else { CHANGE });
+                    return;
+                }
+                if matches!(SECTION.get(), GENERAL | SECURITY) && service().is_none() {
+                    let mut prefs = read();
+                    let current = match preferences(hwnd) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            set(hwnd, INFO, e);
+                            return;
+                        }
+                    };
+                    prefs.automatic = current.automatic;
+                    prefs.target = current.target;
+                    prefs.idle_minutes = current.idle_minutes;
+                    if prefs.target.is_empty() {
+                        set(hwnd, INFO, "请填写默认目标语言");
+                        return;
+                    }
+                    if file().is_none_or(|p| {
+                        serde_json::to_vec_pretty(&prefs)
+                            .map_or(true, |b| vault::replace(&p, &b).is_err())
+                    }) {
+                        set(hwnd, INFO, "无法保存，请检查程序目录权限");
+                        return;
+                    }
+                    close(hwnd);
+                    editor::settings_changed(VIEW.get());
+                    return;
+                }
+            }
             let api = match make_service(hwnd, false) {
                 Ok(v) => v,
                 Err(error) => {
@@ -467,71 +719,86 @@ unsafe fn action(hwnd: HWND, id: i32) {
 unsafe fn layout(hwnd: HWND) {
     let dpi = GetDpiForWindow(hwnd) as i32;
     let px = |n: i32| n * dpi / 96;
-    let font = CreateFontW(
-        -px(15),
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        0,
-        0,
-        0,
-        0,
-        w!("Microsoft YaHei UI"),
-    );
+    let font = ui::font(hwnd, 14);
+    let section = SECTION.get();
+    let quick = QUICK.get();
+    let first = section == WELCOME;
     for (id, x, y, width, height) in [
-        (212, 18, 16, 520, 24),
-        (ADDRESS, 18, 42, 520, 28),
-        (213, 18, 84, 310, 22),
-        (MODEL, 18, 108, 308, 28),
-        (214, 342, 84, 196, 22),
-        (TARGET, 342, 108, 196, 28),
-        (KEY_LABEL, 18, 151, 520, 23),
-        (TOKEN, 18, 176, 520, 28),
-        (AUTO, 18, 218, 520, 26),
-        (215, 18, 250, 520, 47),
-        (INFO, 18, 306, 210, 50),
-        (SECURITY, 232, 306, 90, 34),
-        (DEST, 18, 12, 520, 45),
-        (234, 18, 62, 150, 25),
-        (CURRENT, 168, 60, 370, 28),
-        (235, 18, 100, 150, 25),
-        (NEW, 168, 98, 370, 28),
-        (236, 18, 138, 150, 25),
-        (CONFIRM, 168, 136, 370, 28),
-        (237, 18, 178, 278, 25),
-        (IDLE, 300, 174, 90, 28),
-        (HINT, 18, 216, 520, 76),
-        (SEND, 18, 164, 148, 34),
-        (UNLOCK, 18, 362, 90, 34),
-        (SAVE, 116, 362, 142, 34),
-        (RESET, 266, 362, 112, 34),
-        (PAGE, 330, 306, 100, 34),
-        (LOG, 438, 306, 100, 34),
-        (220, 18, 16, 190, 24),
-        (TEMP, 18, 42, 180, 28),
-        (221, 214, 16, 324, 24),
-        (MODE, 214, 42, 324, 280),
-        (222, 18, 82, 520, 48),
-        (PROMPT, 18, 132, 520, 112),
-        (223, 18, 250, 520, 48),
-        (TEST, 18, 362, 108, 34),
-        (DISABLE, 136, 362, 120, 34),
-        (CANCEL_FORM, 382, 362, 64, 34),
-        (APPLY, 452, 362, 86, 34),
+        (GENERAL, 10, 19, 136, 38),
+        (API, 10, 63, 136, 38),
+        (PAGE, 10, 107, 136, 38),
+        (SECURITY, 10, 151, 136, 38),
+        (LOG, 10, 213, 136, 38),
+        (HEADING, 181, 21, 478, 26),
+        (LABEL_KEY, 181, 75, 190, 24),
+        (SHORTCUT, 419, 72, 236, 175),
+        (214, 181, 138, 200, 24),
+        (TARGET, 419, 134, 236, 30),
+        (AUTO, 181, 204, 470, 28),
+        (DESCRIPTION, 181, 250, 470, 86),
+        (212, 181, 61, 480, 22),
+        (ADDRESS, 181, 85, 474, 30),
+        (213, 181, 128, 474, 22),
+        (MODEL, 181, 152, 474, 30),
+        (KEY_LABEL, 181, 195, 474, 22),
+        (TOKEN, 181, 219, 474, 30),
+        (STORE_LABEL, 181, 270, 133, 24),
+        (STORAGE, 314, 266, 341, 150),
+        (215, 181, 316, 475, 46),
+        (INFO, 16, 397, 430, 50),
+        (DEST, 181, 56, 474, 48),
+        (234, 181, 115, 130, 23),
+        (CURRENT, 313, 112, 342, 30),
+        (235, 181, 163, 130, 23),
+        (NEW, 313, 160, 342, 30),
+        (236, 181, 211, 130, 23),
+        (CONFIRM, 313, 208, 342, 30),
+        (237, 181, 166, 255, 25),
+        (IDLE, 450, 161, 92, 30),
+        (HINT, 181, 265, 474, 59),
+        (SEND, 285, 177, 155, 35),
+        (UNLOCK, 181, 210, 106, 34),
+        (CHANGE, 300, 210, 128, 34),
+        (UPDATE, 441, 210, 150, 34),
+        (RESET, 181, 330, 130, 34),
+        (BACK, 451, 402, 68, 34),
+        (SAVE, 528, 402, 135, 34),
+        (220, 181, 62, 160, 24),
+        (TEMP, 181, 89, 152, 30),
+        (221, 346, 62, 312, 24),
+        (MODE, 346, 89, 310, 300),
+        (222, 181, 136, 475, 45),
+        (PROMPT, 181, 184, 475, 99),
+        (INSERT_SRC, 181, 291, 90, 32),
+        (INSERT_DST, 282, 291, 90, 32),
+        (DEFAULTS, 539, 291, 117, 32),
+        (223, 181, 335, 475, 45),
+        (TEST, 181, 358, 105, 30),
+        (DISABLE, 536, 350, 118, 32),
+        (CANCEL_FORM, 451, 402, 68, 34),
+        (APPLY, 528, 402, 135, 34),
+        (INTRO, 25, 61, 420, 121),
+        (TRY, 324, 192, 121, 35),
+        (SETUP, 24, 192, 155, 35),
     ] {
         let h = GetDlgItem(hwnd, id);
         if !font.is_null() {
             SendMessageW(h, WM_SETFONT, font as usize, 1);
         }
-        let (x, y, width, height) = match (QUICK.get(), id) {
-            (true, INFO) => (18, 101, 520, 54),
-            (true, UNLOCK) => (176, 164, 110, 34),
-            (true, CANCEL_FORM) => (442, 164, 96, 34),
+        let (x, y, width, height) = match id {
+            HEADING if first => (25, 19, 423, 34),
+            DEST if quick => (20, 15, 420, 50),
+            234 if quick => (20, 78, 100, 24),
+            CURRENT if quick => (118, 74, 322, 32),
+            INFO if quick => (20, 117, 420, 53),
+            UNLOCK if quick => (164, 177, 110, 35),
+            CANCEL_FORM if quick => (62, 177, 90, 35),
+            CANCEL_FORM if matches!(section, CHANGE | UPDATE) => (366, 402, 72, 34),
+            INFO if matches!(section, CHANGE | UPDATE) => (16, 397, 340, 50),
+            TEST if section == PAGE => (408, 291, 117, 32),
+            DISABLE if section == SECURITY => (524, 330, 130, 34),
+            KEY_LABEL if section == UPDATE => (181, 168, 474, 22),
+            TOKEN if section == UPDATE => (181, 194, 474, 30),
             _ => (x, y, width, height),
         };
         MoveWindow(h, px(x), px(y), px(width), px(height), 1);
@@ -546,6 +813,29 @@ unsafe fn layout(hwnd: HWND) {
 
 unsafe fn create(hwnd: HWND) -> bool {
     for (id, label) in [
+        (GENERAL, "常规设置"),
+        (API, "翻译服务"),
+        (SHORTCUT, ""),
+        (LABEL_KEY, "框选快捷键"),
+        (STORE_LABEL, "Token 保存方式"),
+        (STORAGE, ""),
+        (HEADING, ""),
+        (TRY, "试试截图"),
+        (SETUP, "配置翻译服务…"),
+        (
+            INTRO,
+            "ScreenTrans 已在系统托盘运行。\r\n\r\n按 Ctrl + Alt + Q 拖动框选，松开鼠标即可识别。\r\n文字识别在本机完成，启用翻译后只发送文字。\r\n右键托盘图标可以更改设置或退出。",
+        ),
+        (CHANGE, "修改主密码…"),
+        (UPDATE, "更新密钥…"),
+        (DEFAULTS, "恢复默认"),
+        (INSERT_SRC, "＋源语言"),
+        (INSERT_DST, "＋目标语言"),
+        (BACK, "返回"),
+        (
+            DESCRIPTION,
+            "关闭自动翻译后，可先校对原文，再按 Ctrl + Enter 发送。\r\n\r\n识别置信度低或仅有网址时会暂停自动发送。",
+        ),
         (212, "API 地址   ·   完整 Chat Completions 地址或 /v1 基址"),
         (ADDRESS, ""),
         (213, "模型名称"),
@@ -555,12 +845,9 @@ unsafe fn create(hwnd: HWND) -> bool {
         (KEY_LABEL, ""),
         (TOKEN, ""),
         (AUTO, "截图后自动将整理的原文发送到上述地址翻译"),
-        (
-            215,
-            "仅发送文字。点击「主密码」可加密保存或解锁 Token。\r\n测试连接会发送固定短句，可能产生费用。",
-        ),
+        (215, "仅发送文字。测试连接会发送固定短句，可能产生费用。"),
         (INFO, ""),
-        (SECURITY, "主密码"),
+        (SECURITY, "安全与凭据"),
         (CURRENT, ""),
         (NEW, ""),
         (CONFIRM, ""),
@@ -575,7 +862,7 @@ unsafe fn create(hwnd: HWND) -> bool {
         (236, "确认新主密码"),
         (237, "未使用翻译时自动锁定（分钟）"),
         (HINT, ""),
-        (PAGE, "高级设置"),
+        (PAGE, "模型与提示词"),
         (LOG, "API 日志"),
         (220, "温度  ·  留空或 0–2"),
         (TEMP, ""),
@@ -596,7 +883,7 @@ unsafe fn create(hwnd: HWND) -> bool {
         (APPLY, "应用设置"),
     ] {
         let edit = (ADDRESS..=TARGET).contains(&id) || matches!(id, TEMP | PROMPT | CURRENT..=IDLE);
-        let (class, style) = if id == MODE {
+        let (class, style) = if matches!(id, MODE | SHORTCUT | STORAGE) {
             (
                 w!("COMBOBOX"),
                 WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
@@ -618,7 +905,7 @@ unsafe fn create(hwnd: HWND) -> bool {
                     },
             )
         } else if (AUTO..=DISABLE).contains(&id)
-            || matches!(id, PAGE | LOG | SECURITY | SEND | UNLOCK..=RESET)
+            || matches!(id, PAGE | LOG | SECURITY | SEND | UNLOCK..=RESET | GENERAL | API | TRY | SETUP | CHANGE..=BACK)
         {
             (
                 w!("BUTTON"),
@@ -626,7 +913,7 @@ unsafe fn create(hwnd: HWND) -> bool {
                     | if id == AUTO {
                         BS_AUTOCHECKBOX as u32
                     } else {
-                        0
+                        BS_OWNERDRAW as u32
                     },
             )
         } else {
@@ -648,6 +935,16 @@ unsafe fn create(hwnd: HWND) -> bool {
         );
         if control.is_null() {
             return false;
+        }
+        if matches!(id, SHORTCUT | STORAGE) {
+            let items: &[&str] = if id == SHORTCUT {
+                &["Ctrl + Alt + Q", "Ctrl + Alt + S", "Ctrl + Alt + W"]
+            } else {
+                &["仅本次运行（不写入密钥）", "使用主密码加密保存"]
+            };
+            for item in items {
+                SendMessageW(control, CB_ADDSTRING, 0, wide(item).as_ptr() as isize);
+            }
         }
         if id == MODE {
             for (_, name) in THINKING {
@@ -677,6 +974,72 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             if !create(hwnd) {
                 return -1;
             }
+        }
+        WM_COMMAND if w >> 16 == CBN_SELCHANGE as usize && (w & 0xffff) == STORAGE as usize => {
+            set(
+                hwnd,
+                APPLY,
+                if encrypted(hwnd) {
+                    "下一步…"
+                } else {
+                    "应用设置"
+                },
+            );
+            set(
+                hwnd,
+                INFO,
+                if encrypted(hwnd) {
+                    "下一步将验证或设置主密码。"
+                } else {
+                    "仅在本次运行使用输入的密钥。"
+                },
+            );
+        }
+        WM_ERASEBKGND => {
+            let mut r = RECT::default();
+            GetClientRect(hwnd, &mut r);
+            ui::fill(w as HDC, r, ui::PAPER);
+            if !QUICK.get() && !welcoming() {
+                let dpi = GetDpiForWindow(hwnd) as i32;
+                ui::fill(
+                    w as HDC,
+                    RECT {
+                        right: 156 * dpi / 96,
+                        ..r
+                    },
+                    ui::RAIL,
+                );
+                r.top = 390 * dpi / 96;
+                ui::fill(w as HDC, r, ui::BASE);
+            }
+            return 1;
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let id = GetDlgCtrlID(l as HWND);
+            return ui::color(
+                w,
+                if id == INFO && !QUICK.get() {
+                    ui::BASE
+                } else {
+                    ui::PAPER
+                },
+                if id == HEADING { ui::TEAL } else { ui::INK },
+            );
+        }
+        WM_DRAWITEM => {
+            let id = w as i32;
+            let nav = matches!(id, GENERAL | PAGE | SECURITY | API | LOG);
+            let active = match SECTION.get() {
+                ADDRESS => API,
+                CHANGE | UPDATE => SECURITY,
+                s => s,
+            };
+            return ui::button(
+                l,
+                matches!(id, SEND | SAVE | APPLY | TRY),
+                nav && active == id,
+                if nav { ui::RAIL } else { ui::BASE },
+            );
         }
         WM_DPICHANGED => {
             let r = &*(l as *const RECT);
@@ -725,6 +1088,16 @@ pub(super) unsafe fn key(msg: &MSG) -> bool {
     if hwnd.is_null() || (msg.hwnd != hwnd && IsChild(hwnd, msg.hwnd) == 0) {
         return false;
     }
+    if msg.message == WM_KEYDOWN
+        && msg.wParam == VK_RETURN as usize
+        && msg.hwnd == GetDlgItem(hwnd, CURRENT)
+        && SECTION.get() == SECURITY
+    {
+        if msg.lParam & (1 << 30) == 0 {
+            action(hwnd, UNLOCK);
+        }
+        return true;
+    }
     if QUICK.get()
         && msg.hwnd == GetDlgItem(hwnd, CURRENT)
         && msg.message == WM_KEYDOWN
@@ -750,6 +1123,7 @@ pub(super) unsafe fn key(msg: &MSG) -> bool {
 }
 
 pub(super) unsafe fn open() {
+    dismiss_welcome();
     show(false);
 }
 unsafe fn show(quick: bool) {
@@ -771,8 +1145,8 @@ unsafe fn show(quick: bool) {
         let mut rect = RECT {
             left: 0,
             top: 0,
-            right: 556 * dpi as i32 / 96,
-            bottom: 414 * dpi as i32 / 96,
+            right: 680 * dpi as i32 / 96,
+            bottom: 452 * dpi as i32 / 96,
         };
         AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi);
         hwnd = CreateWindowExW(
@@ -815,6 +1189,13 @@ unsafe fn show(quick: bool) {
         for id in [PAGE, LOG, SECURITY] {
             ShowWindow(GetDlgItem(hwnd, id), if quick { SW_HIDE } else { SW_SHOW });
         }
+        SendMessageW(GetDlgItem(hwnd, STORAGE), CB_SETCURSEL, 0, 0);
+        SendMessageW(
+            GetDlgItem(hwnd, SHORTCUT),
+            CB_SETCURSEL,
+            b"QSW".iter().position(|k| *k == KEY.get()).unwrap_or(0),
+            0,
+        );
         page(hwnd, ADDRESS);
         set(hwnd, IDLE, &prefs.idle_minutes.to_string());
         set(
@@ -855,7 +1236,7 @@ unsafe fn show(quick: bool) {
             hwnd,
             INFO,
             if locked() {
-                "已锁定，点击主密码解锁。"
+                "已锁定，请前往「安全与凭据」解锁。"
             } else {
                 "应用设置仅本次使用 Token。"
             },
@@ -875,22 +1256,11 @@ unsafe fn show(quick: bool) {
                 "按回车解锁并翻译当前原文。暂不发送请点「仅解锁」。\r\n取消后仍可离线识别和编辑。",
             );
         }
-        let dpi = GetDpiForWindow(hwnd);
-        let mut r = RECT {
-            right: 556 * dpi as i32 / 96,
-            bottom: if quick { 216 } else { 414 } * dpi as i32 / 96,
-            ..Default::default()
-        };
-        AdjustWindowRectExForDpi(&mut r, WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, 0, 0, dpi);
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            0,
-            0,
-            r.right - r.left,
-            r.bottom - r.top,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        if quick {
+            resize(hwnd, 460, 231);
+        } else {
+            resize(hwnd, 680, 452);
+        }
         layout(hwnd);
         ShowWindow(hwnd, SW_SHOW);
     }
@@ -909,4 +1279,13 @@ unsafe fn show(quick: bool) {
 pub(super) unsafe fn visible() -> bool {
     let hwnd = WINDOW.get();
     !hwnd.is_null() && IsWindowVisible(hwnd) != 0
+}
+
+pub(super) fn first_run() -> bool {
+    !stored() && file().is_some_and(|p| !p.exists())
+}
+pub(super) unsafe fn dismiss_welcome() {
+    if welcoming() {
+        close(WINDOW.get());
+    }
 }

@@ -178,8 +178,29 @@ def click(view, control):
     user.SendMessageW(button, 0xF5, 0, 0)
 
 
+def menu_command(view, command):
+    # Exercise the real popup and its keyboard selection on the CI desktop.
+    post(user.GetDlgItem(view, 118), 0xF5)
+    for _ in range(100):
+        if user.FindWindowW("#32768", None):
+            break
+        time.sleep(.03)
+    else:
+        raise AssertionError("More menu did not open")
+    for key in [0x24] + [0x28] * {108: 2, 114: 3}[command] + [0x0D]:
+        user.keybd_event(key, 0, 0, 0)
+        user.keybd_event(key, 0, 2, 0)
+
+
 def configure(view):
-    click(view, 112)
+    form = wait_for("Settings", True)
+    assert user.IsWindowVisible(user.GetDlgItem(form, 248))
+    click(form, 249)
+    click(form, 240)
+    assert user.IsWindowVisible(user.GetDlgItem(form, 242))
+    assert not user.IsWindowVisible(user.GetDlgItem(form, 203))
+    click(form, 241)
+    print("First-run guide and settings navigation passed")
     options = wait_for("Settings", True)
     set_field(options, 201, "https://example.org/v1")
     set_field(options, 202, "mock-v4")
@@ -218,15 +239,28 @@ def triple_click(view, control):
 
 
 def verify_options(view):
-    click(view, 114)
+    menu_command(view, 114)
     log = wait_for("Log", True)
     await_field(log, 301, "HTTP 429")
     history = text(log, 301)
     assert expected in history and "模拟翻译" in history and "已取消" in history
     assert "test-only" not in history and "Authorization" not in history
+    click(log, 307)
+    assert "HTTP 429" not in text(log, 301) and expected in text(log, 301)
+    click(log, 308)
+    assert "HTTP 429" in text(log, 301) and "  POST " not in text(log, 301)
+    click(log, 306)
+    listing = user.GetDlgItem(log, 305)
+    assert user.SendMessageW(listing, 0x18B, 0, 0) > 2
+    user.SendMessageW(listing, 0x186, 1, 0)
+    user.SendMessageW(log, 0x111, (1 << 16) | 305, listing)
+    assert text(log, 301).count("  POST ") == 1
+    click(log, 309)
+    assert text(log, 301).count("  POST ") == 1
+    click(log, 309)
     click(log, 302)
     assert expected not in text(log, 301)
-    click(view, 114)
+    click(log, 304)
     wait_for("Log", False)
     click(view, 112)
     options = wait_for("Settings", True)
@@ -332,6 +366,13 @@ def verify_vault(view, window):
     set_field(form, 201, "https://127.0.0.1:1/v1")
     set_field(form, 203, token)
     click(form, 225)
+    set_field(form, 229, "1")
+    click(form, 241)
+    storage = user.GetDlgItem(form, 244)
+    user.SendMessageW(storage, 0x14E, 1, 0)
+    user.SendMessageW(form, 0x111, (1 << 16) | 244, storage)
+    click(form, 206)
+    assert user.IsWindowVisible(user.GetDlgItem(form, 227))
     set_field(form, 227, password)
     set_field(form, 228, "different")
     click(form, 231)
@@ -339,7 +380,6 @@ def verify_vault(view, window):
     assert not vault.exists()
     set_field(form, 227, password)
     set_field(form, 228, password)
-    set_field(form, 229, "1")
     click(form, 231)
     wait_for("Settings", False)
     original = vault.read_bytes()
@@ -369,6 +409,7 @@ def verify_vault(view, window):
     click(view, 112)
     form = wait_for("Settings", True)
     click(form, 225)
+    click(form, 251)
     def rotate():
         set_field(form, 226, password)
         set_field(form, 227, next_password)
@@ -435,7 +476,7 @@ def verify_move():
             wait_for("Settings", False)
             assert text(view, 101) == expected
             prefs.write_bytes(original)
-            click(view, 108)
+            menu_command(view, 108)
             await_field(view, 101, expected)
             assert not user.IsWindowVisible(form)
             click(view, 110)
@@ -448,7 +489,7 @@ def verify_move():
             wait_for("Settings", False)
             # Use an unavailable loopback HTTPS endpoint. Inspect the actual
             # outgoing payload without sending credentials to a third party.
-            click(view, 114)
+            menu_command(view, 114)
             log = wait_for("Log", True)
             await_field(log, 301, expected)
             history = text(log, 301)
@@ -531,3 +572,4 @@ finally:
     server.shutdown()
     config.unlink(missing_ok=True)
     vault.unlink(missing_ok=True)
+    config.with_name("hotkey.txt").unlink(missing_ok=True)

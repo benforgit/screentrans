@@ -5,6 +5,8 @@ const LIMIT: usize = 8 * 1024 * 1024;
 struct Entry {
     id: u64,
     text: String,
+    boundary: usize,
+    summary: String,
 }
 struct History {
     revision: u64,
@@ -18,9 +20,10 @@ impl History {
             bytes -= self.entries.pop_front().unwrap().text.len();
         }
     }
-    fn update(&mut self, id: u64, suffix: &str) {
+    fn update(&mut self, id: u64, suffix: &str, summary: String) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
             entry.text.push_str(suffix);
+            entry.summary = summary;
             self.revision += 1;
             self.trim();
         }
@@ -36,28 +39,61 @@ pub fn clear() {
     h.entries.clear();
     h.revision += 1;
 }
-pub fn toggle_pause() {
+pub fn pause(clear: bool) {
     let mut h = HISTORY.lock().unwrap();
-    h.paused = !h.paused;
-    h.entries.clear();
+    h.paused = clear || !h.paused;
+    if clear {
+        h.entries.clear();
+    }
     h.revision += 1;
 }
-pub fn snapshot(previous: u64) -> Option<(u64, bool, String)> {
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Part {
+    #[default]
+    Both,
+    Request,
+    Response,
+}
+pub struct Snapshot {
+    pub revision: u64,
+    pub paused: bool,
+    pub items: Vec<(u64, String)>,
+    pub text: String,
+}
+// Copy only the selected body. Never hold the history lock while sending
+// window messages, or split a body using delimiters supplied by the server.
+pub fn snapshot(previous: u64, selected: Option<u64>, part: Part) -> Option<Snapshot> {
     let h = HISTORY.lock().unwrap();
     if previous == h.revision {
         return None;
     }
-    Some((
-        h.revision,
-        h.paused,
-        h.entries
-            .iter()
-            .map(|e| e.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\r\n\r\n"),
-    ))
+    let items = h
+        .entries
+        .iter()
+        .rev()
+        .map(|e| (e.id, format!("#{}   {}", e.id, e.summary)))
+        .collect();
+    let selected = selected.filter(|id| h.entries.iter().any(|e| e.id == *id));
+    let text = h
+        .entries
+        .iter()
+        .filter(|e| selected.is_none_or(|id| id == e.id))
+        .map(|e| match part {
+            Part::Both => e.text.as_str(),
+            Part::Request => &e.text[..e.boundary],
+            Part::Response if e.boundary == e.text.len() => "等待响应…",
+            Part::Response => e.text[e.boundary..].trim_start(),
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n\r\n");
+    Some(Snapshot {
+        revision: h.revision,
+        paused: h.paused,
+        items,
+        text,
+    })
 }
-
 fn display(bytes: &[u8], token: &str) -> String {
     let mut s = String::from_utf8_lossy(bytes).into_owned();
     // Decode JSON escapes before redacting a key echoed by an upstream error.
@@ -97,7 +133,12 @@ impl Trace {
                 display(url.as_bytes(), token),
                 display(body, token)
             );
-            h.entries.push_back(Entry { id, text });
+            h.entries.push_back(Entry {
+                id,
+                boundary: text.len(),
+                text,
+                summary: "进行中".into(),
+            });
             h.trim();
             Some(id)
         };
@@ -119,7 +160,19 @@ impl Trace {
                 error.unwrap_or(""),
                 display(body, token)
             );
-            HISTORY.lock().unwrap().update(id, &suffix);
+            HISTORY.lock().unwrap().update(
+                id,
+                &suffix,
+                format!(
+                    "{} · {} ms",
+                    if status.is_empty() {
+                        error.unwrap_or("已结束")
+                    } else {
+                        &status
+                    },
+                    self.start.elapsed().as_millis()
+                ),
+            );
         }
     }
 }
@@ -132,6 +185,24 @@ impl Drop for Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn split_and_pause() {
+        let mut trace = Trace::start("https://example.org", b"request-secret", "secret");
+        trace.status(200);
+        trace.finish(b"reply-secret", "secret", None);
+        let snap = snapshot(0, None, Part::Both).unwrap();
+        let id = Some(snap.items[0].0);
+        assert!(snapshot(snap.revision, id, Part::Both).is_none());
+        let req = snapshot(0, id, Part::Request).unwrap();
+        assert!(req.text.contains("request-") && !req.text.contains("reply-"));
+        let res = snapshot(0, id, Part::Response).unwrap();
+        assert!(res.text.contains("HTTP 200") && !res.text.contains("secret"));
+        pause(false);
+        assert_eq!(snapshot(0, id, Part::Both).unwrap().text, snap.text);
+        pause(true);
+        assert!(snapshot(0, None, Part::Both).unwrap().items.is_empty());
+        pause(false);
+    }
     #[test]
     fn redaction_and_clear() {
         assert_eq!(
@@ -147,12 +218,14 @@ mod tests {
             h.entries.push_back(Entry {
                 id,
                 text: "test".into(),
+                boundary: 4,
+                summary: String::new(),
             });
         }
         h.trim();
         assert_eq!(h.entries.front().unwrap().id, 2);
         h.entries.clear();
-        h.update(21, "late reply");
+        h.update(21, "late reply", String::new());
         assert!(h.entries.is_empty());
     }
 }

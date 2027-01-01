@@ -26,6 +26,11 @@ const LOG: i32 = 114;
 const SOURCE: i32 = 115;
 const TARGET: i32 = 116;
 const ARROW: i32 = 117;
+const MORE: i32 = 118;
+const AGAIN: i32 = 119;
+const LOCK: i32 = 120;
+const STATE: i32 = 121;
+const COPY_TIMER: usize = 45;
 const DETECT_TIMER: usize = 44;
 const TIMER: usize = 42;
 const TRANSLATION_TIMER: usize = 43;
@@ -35,6 +40,9 @@ thread_local! {
     static WORKER:RefCell<Option<Worker>>=const{RefCell::new(None)};
     static GENERATION:Cell<u64>=const{Cell::new(0)};
     static FONT:Cell<HFONT>=const{Cell::new(null_mut())};
+    static BODY_FONT:Cell<HFONT>=const{Cell::new(null_mut())};
+    static COPIED:Cell<i32>=const{Cell::new(0)};
+    static STARTED:Cell<Option<std::time::Instant>>=const{Cell::new(None)};
     static ORIGINAL:Cell<bool>=const{Cell::new(false)};
 }
 unsafe fn child(view: HWND, id: i32) -> HWND {
@@ -70,7 +78,7 @@ unsafe fn create(view: HWND) -> bool {
             "",
             (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32 | WS_VSCROLL | WS_TABSTOP,
         ),
-        (SETTINGS, w!("BUTTON"), "翻译设置", WS_TABSTOP),
+        (SETTINGS, w!("BUTTON"), "设置", WS_TABSTOP),
         (TRANSLATE, w!("BUTTON"), "重新翻译  Ctrl+Enter", WS_TABSTOP),
         (COPY_RESULT, w!("BUTTON"), "复制译文", WS_TABSTOP),
         (
@@ -85,11 +93,10 @@ unsafe fn create(view: HWND) -> bool {
             "",
             (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32 | WS_VSCROLL | WS_TABSTOP,
         ),
-        (TOGGLE, w!("BUTTON"), "查看原始 OCR", WS_TABSTOP),
+        (TOGGLE, w!("BUTTON"), "原始 OCR", WS_TABSTOP),
         (COPY, w!("BUTTON"), "复制文字", WS_TABSTOP),
-        (LOG, w!("BUTTON"), "API 日志", WS_TABSTOP),
-        (IMAGE, w!("BUTTON"), "复制截图", WS_TABSTOP),
-        (RETRY, w!("BUTTON"), "重新识别", WS_TABSTOP),
+        (STATE, w!("BUTTON"), "本机识别", WS_TABSTOP),
+        (MORE, w!("BUTTON"), "•••", WS_TABSTOP),
         (
             PIN,
             w!("BUTTON"),
@@ -99,10 +106,20 @@ unsafe fn create(view: HWND) -> bool {
     ] {
         let edit = matches!(id, EDIT | RAW | TRANSLATED);
         let h = CreateWindowExW(
-            if edit { WS_EX_CLIENTEDGE } else { 0 },
+            0,
             class,
             wide(label).as_ptr(),
-            WS_CHILD | style | if id == RAW { 0 } else { WS_VISIBLE },
+            WS_CHILD
+                | style
+                | if matches!(
+                    id,
+                    STATE | TOGGLE | COPY | COPY_RESULT | SETTINGS | TRANSLATE | MORE
+                ) {
+                    BS_OWNERDRAW as u32
+                } else {
+                    0
+                }
+                | if id == RAW { 0 } else { WS_VISIBLE },
             0,
             0,
             1,
@@ -137,25 +154,23 @@ unsafe fn create(view: HWND) -> bool {
 }
 unsafe fn set_font(view: HWND) {
     let dpi = GetDpiForWindow(view) as i32;
-    let font = CreateFontW(
-        -16 * dpi / 96,
-        0,
-        0,
-        0,
-        FW_NORMAL as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        0,
-        0,
-        0,
-        0,
-        w!("Microsoft YaHei UI"),
-    );
+    let font = ui::font(view, 14);
+    let body = ui::font(view, 17);
     if !font.is_null() {
-        for id in EDIT..=ARROW {
-            SendMessageW(child(view, id), WM_SETFONT, font as usize, 1);
+        for id in EDIT..=STATE {
+            let h = child(view, id);
+            if !h.is_null() {
+                SendMessageW(
+                    h,
+                    WM_SETFONT,
+                    if matches!(id, EDIT | RAW | TRANSLATED) && !body.is_null() {
+                        body
+                    } else {
+                        font
+                    } as usize,
+                    1,
+                );
+            }
         }
         for id in [EDIT, RAW, TRANSLATED] {
             SendMessageW(
@@ -165,11 +180,27 @@ unsafe fn set_font(view: HWND) {
                 (8 * dpi / 96 * 0x10001) as isize,
             );
         }
-        let old = FONT.replace(font);
-        if !old.is_null() {
-            DeleteObject(old);
-        }
+        ui::replace_font(&FONT, font);
     }
+    ui::replace_font(&BODY_FONT, body);
+}
+fn panels(w: i32, h: i32, dpi: i32) -> [RECT; 2] {
+    let px = |n: i32| n * dpi / 96;
+    let mid = (h - px(10)) / 2;
+    [
+        RECT {
+            left: px(14),
+            right: w - px(14),
+            top: px(52),
+            bottom: mid - px(5),
+        },
+        RECT {
+            left: px(14),
+            right: w - px(14),
+            top: mid + px(5),
+            bottom: h - px(62),
+        },
+    ]
 }
 unsafe fn layout(view: HWND) {
     let mut rc = RECT::default();
@@ -180,26 +211,112 @@ unsafe fn layout(view: HWND) {
     let place = |id, x, y, width, height| {
         MoveWindow(child(view, id), x, y, width, height, 1);
     };
-    let half = (h - px(218)) / 2;
-    place(SOURCE, px(14), px(10), px(166), px(310));
-    place(ARROW, px(187), px(12), px(25), px(26));
-    place(TARGET, px(214), px(10), w - px(422), px(340));
-    place(STATUS, px(16), px(46), w - px(32), px(25));
-    place(SETTINGS, w - px(196), px(8), px(100), px(30));
-    place(PIN, w - px(82), px(10), px(70), px(28));
+    let [a, b] = panels(w, h, dpi);
+    place(SOURCE, px(16), px(13), px(152), px(310));
+    place(ARROW, px(176), px(13), px(22), px(26));
+    place(TARGET, px(201), px(13), px(150), px(340));
+    place(PIN, w - px(203), px(13), px(66), px(24));
+    place(SETTINGS, w - px(133), px(9), px(65), px(32));
+    place(MORE, w - px(61), px(9), px(46), px(32));
+    place(STATUS, px(28), a.top + px(10), w - px(240), px(24));
+    place(TOGGLE, w - px(205), a.top + px(4), px(96), px(32));
+    place(COPY, w - px(106), a.top + px(4), px(84), px(32));
     for id in [EDIT, RAW] {
-        place(id, px(14), px(76), w - px(28), half);
+        place(
+            id,
+            px(20),
+            a.top + px(42),
+            w - px(40),
+            a.bottom - a.top - px(51),
+        );
     }
-    let y = half + px(84);
-    place(TOGGLE, px(14), y, px(132), px(32));
-    place(RETRY, px(152), y, px(94), px(32));
-    place(COPY, w - px(308), y, px(100), px(32));
-    place(TRANSLATE, w - px(200), y, px(186), px(32));
-    place(TRANSLATION_STATUS, px(16), y + px(46), w - px(32), px(25));
-    place(TRANSLATED, px(14), y + px(76), w - px(28), h - y - px(134));
-    place(LOG, px(124), h - px(47), px(100), px(34));
-    place(IMAGE, px(14), h - px(47), px(100), px(34));
-    place(COPY_RESULT, w - px(114), h - px(47), px(100), px(34));
+    place(
+        TRANSLATION_STATUS,
+        px(28),
+        b.top + px(10),
+        w - px(144),
+        px(24),
+    );
+    place(COPY_RESULT, w - px(106), b.top + px(4), px(84), px(32));
+    place(
+        TRANSLATED,
+        px(20),
+        b.top + px(42),
+        w - px(40),
+        b.bottom - b.top - px(51),
+    );
+    place(STATE, px(14), h - px(48), px(194), px(36));
+    place(TRANSLATE, w - px(207), h - px(48), px(192), px(36));
+    InvalidateRect(view, null(), 1);
+}
+unsafe fn paint(view: HWND, dc: HDC) {
+    let mut rc = RECT::default();
+    GetClientRect(view, &mut rc);
+    ui::fill(dc, rc, ui::BASE);
+    let dpi = GetDpiForWindow(view) as i32;
+    for r in panels(rc.right, rc.bottom, dpi) {
+        ui::card(dc, r, 12 * dpi / 96, ui::PAPER, ui::RULE);
+    }
+    rc.top = rc.bottom - 55 * dpi / 96;
+    ui::fill(dc, rc, ui::RAIL);
+}
+unsafe fn more(view: HWND) {
+    let menu = CreatePopupMenu();
+    let mut r = RECT::default();
+    GetWindowRect(child(view, MORE), &mut r);
+    for (id, label) in [
+        (AGAIN, "再次框选"),
+        (IMAGE, "复制截图"),
+        (RETRY, "重新识别"),
+        (0, ""),
+        (LOG, "API 日志…"),
+        (LOCK, "立即锁定"),
+    ] {
+        let flags = if id == 0 {
+            MF_SEPARATOR
+        } else if id == RETRY && OCR_BUSY.get() {
+            MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        AppendMenuW(menu, flags, id as usize, wide(label).as_ptr());
+    }
+    let id = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
+        r.right,
+        r.bottom,
+        0,
+        view,
+        null(),
+    );
+    DestroyMenu(menu);
+    if id > 0 {
+        command(view, id)
+    }
+}
+unsafe fn restore_copy(view: HWND) {
+    KillTimer(view, COPY_TIMER);
+    match COPIED.take() {
+        COPY => caption(
+            view,
+            COPY,
+            if ORIGINAL.get() {
+                "复制原稿"
+            } else {
+                "复制原文"
+            },
+        ),
+        COPY_RESULT => caption(view, COPY_RESULT, "复制译文"),
+        MORE => caption(view, MORE, "•••"),
+        _ => {}
+    }
+}
+unsafe fn copied(view: HWND, id: i32) {
+    restore_copy(view);
+    caption(view, id, if id == MORE { "✓" } else { "已复制" });
+    COPIED.set(id);
+    SetTimer(view, COPY_TIMER, 1200, None);
 }
 
 unsafe fn original(view: HWND, on: bool) {
@@ -208,21 +325,13 @@ unsafe fn original(view: HWND, on: bool) {
     caption(view, COPY, if on { "复制原稿" } else { "复制原文" });
     ShowWindow(child(view, if on { EDIT } else { RAW }), SW_HIDE);
     ShowWindow(active(view), SW_SHOW);
-    caption(
-        view,
-        TOGGLE,
-        if on {
-            "返回编辑"
-        } else {
-            "查看原始 OCR"
-        },
-    );
+    caption(view, TOGGLE, if on { "返回编辑" } else { "原始 OCR" });
 }
 unsafe fn busy(view: HWND, on: bool) {
     OCR_BUSY.set(on);
     SendMessageW(child(view, EDIT), EM_SETREADONLY, on as usize, 0);
     EnableWindow(child(view, TRANSLATE), (!on && !ORIGINAL.get()) as i32);
-    for id in [RETRY, TOGGLE, COPY] {
+    for id in [TOGGLE, COPY] {
         EnableWindow(child(view, id), (!on) as i32);
     }
 }
@@ -364,6 +473,9 @@ pub(super) unsafe fn show(view: HWND, crop: Area) {
 unsafe fn invalidate(view: HWND) {
     KillTimer(view, TRANSLATION_TIMER);
     REQUEST.set(None);
+    caption(view, STATE, "再次框选");
+    restore_copy(view);
+    caption(view, TRANSLATE, "翻译  Ctrl+Enter");
     caption(view, TRANSLATED, "");
     EnableWindow(child(view, COPY_RESULT), 0);
     EnableWindow(
@@ -379,8 +491,10 @@ unsafe fn translation_idle(view: HWND) {
         TRANSLATE,
         if locked {
             "解锁并翻译…"
+        } else if settings::service().is_none() {
+            "配置翻译服务…"
         } else {
-            "重新翻译  Ctrl+Enter"
+            "翻译  Ctrl+Enter"
         },
     );
     let label = if locked {
@@ -388,7 +502,7 @@ unsafe fn translation_idle(view: HWND) {
     } else if settings::service().is_some() {
         format!("译文  ·  {}   ·   按 Ctrl+Enter 翻译", target_name(view))
     } else {
-        "译文  ·  请先打开翻译设置并应用 API 配置".into()
+        "译文  ·  仅本机识别，配置翻译服务后即可翻译".into()
     };
     caption(view, TRANSLATION_STATUS, &label);
 }
@@ -446,6 +560,8 @@ unsafe fn translate(view: HWND) {
     settings::touch();
     match Request::start(service, source.clone()) {
         Ok(req) if SetTimer(view, TRANSLATION_TIMER, 50, None) != 0 => {
+            caption(view, STATE, "取消翻译");
+            STARTED.set(Some(std::time::Instant::now()));
             REQUEST.set(Some((source, req)));
             caption(
                 view,
@@ -465,6 +581,7 @@ unsafe fn poll_translation(view: HWND) {
         return;
     };
     KillTimer(view, TRANSLATION_TIMER);
+    caption(view, STATE, "再次框选");
     if control_text(child(view, EDIT)).replace("\r\n", "\n") != sent {
         translation_idle(view);
         return;
@@ -478,15 +595,39 @@ unsafe fn poll_translation(view: HWND) {
                 TRANSLATED,
                 &s.replace("\r\n", "\n").replace('\n', "\r\n"),
             );
-            caption(view, TRANSLATION_STATUS, &format!("译文  ·  {target}"));
+            let ms = STARTED
+                .take()
+                .map(|t| t.elapsed().as_millis())
+                .unwrap_or_default();
+            caption(view, TRANSLATE, "重新翻译  Ctrl+Enter");
+            caption(
+                view,
+                TRANSLATION_STATUS,
+                &format!("译文  ·  {target}   ·   {ms} ms"),
+            );
             EnableWindow(child(view, COPY_RESULT), 1);
         }
-        Err(error) => caption(view, TRANSLATION_STATUS, &format!("译文  ·  {error}")),
+        Err(error) => {
+            caption(view, TRANSLATE, "重试  Ctrl+Enter");
+            caption(view, TRANSLATION_STATUS, &format!("译文  ·  {error}"));
+        }
     }
 }
 
 unsafe fn command(view: HWND, id: i32) {
     match id {
+        MORE => more(view),
+        STATE if !REQUEST.with_borrow(Option::is_some) => {
+            PostMessageW(HOST.get(), START, 0, 0);
+        }
+        AGAIN => {
+            PostMessageW(HOST.get(), START, 0, 0);
+        }
+        LOCK => settings::lock(),
+        STATE if REQUEST.with_borrow(Option::is_some) => {
+            invalidate(view);
+            translation_idle(view);
+        }
         TRANSLATE => translate(view),
         LOG => log::toggle(),
         SETTINGS => settings::open(),
@@ -521,6 +662,8 @@ unsafe fn command(view: HWND, id: i32) {
         IMAGE => {
             if !PREVIEW.with_borrow(|s| s.as_ref().is_some_and(|img| img.copy(view))) {
                 warn("无法复制截图，请稍后重试。")
+            } else {
+                copied(view, MORE)
             }
         }
         COPY | COPY_RESULT => {
@@ -537,7 +680,11 @@ unsafe fn command(view: HWND, id: i32) {
                 (&mut b as *mut u32) as isize,
             );
             SendMessageW(h, EM_SETSEL, 0, -1);
+            let before = GetClipboardSequenceNumber();
             SendMessageW(h, WM_COPY, 0, 0);
+            if GetClipboardSequenceNumber() != before {
+                copied(view, id);
+            }
             SendMessageW(h, EM_SETSEL, a as usize, b as isize);
             SetFocus(h);
         }
@@ -610,6 +757,41 @@ pub(super) unsafe extern "system" fn procedure(
                 return -1;
             }
         }
+        WM_TIMER if w == COPY_TIMER => restore_copy(hwnd),
+        WM_ERASEBKGND => {
+            paint(hwnd, w as HDC);
+            return 1;
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
+            let id = GetDlgCtrlID(l as HWND);
+            return ui::color(
+                w,
+                if matches!(id, ARROW | PIN) {
+                    ui::BASE
+                } else {
+                    ui::PAPER
+                },
+                if id == TRANSLATION_STATUS {
+                    ui::TEAL
+                } else {
+                    ui::INK
+                },
+            );
+        }
+        WM_DRAWITEM => {
+            return ui::button(
+                l,
+                w == TRANSLATE as usize,
+                false,
+                if matches!(w as i32, SETTINGS | MORE) {
+                    ui::BASE
+                } else if matches!(w as i32, TRANSLATE | STATE) {
+                    ui::RAIL
+                } else {
+                    ui::PAPER
+                },
+            );
+        }
         WM_GETMINMAXINFO => {
             let dpi = GetDpiForWindow(hwnd) as i32;
             (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT {
@@ -658,6 +840,13 @@ pub(super) unsafe extern "system" fn procedure(
             invalidate(hwnd);
             SetTimer(hwnd, DETECT_TIMER, 200, None);
             translation_idle(hwnd);
+            if settings::service().is_some() {
+                caption(
+                    hwnd,
+                    TRANSLATION_STATUS,
+                    "译文  ·  原文已修改，按 Ctrl+Enter 翻译",
+                );
+            }
         }
         WM_COMMAND if w >> 16 == BN_CLICKED as usize => command(hwnd, (w & 0xffff) as i32),
         WM_CLOSE => {
@@ -677,6 +866,10 @@ pub(super) unsafe extern "system" fn procedure(
             caption(hwnd, RAW, "");
         }
         WM_DESTROY => {
+            let body = BODY_FONT.take();
+            if !body.is_null() {
+                DeleteObject(body);
+            }
             let font = FONT.replace(null_mut());
             if !font.is_null() {
                 DeleteObject(font);

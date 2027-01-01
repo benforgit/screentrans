@@ -1,11 +1,19 @@
 use super::*;
 use screentrans_ocr::interaction;
-use windows_sys::Win32::UI::Controls::{EM_SCROLLCARET, EM_SETLIMITTEXT, EM_SETSEL};
+use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
+const LIST: i32 = 305;
+const BOTH: i32 = 306;
+const REQUEST: i32 = 307;
+const RESPONSE: i32 = 308;
+const TOGGLE: i32 = 309;
+const NOTE: i32 = 310;
 const BODY: i32 = 301;
 const CLEAR: i32 = 302;
 const PAUSE: i32 = 303;
 const CLOSE: i32 = 304;
 thread_local! {
+    static PART:Cell<interaction::Part>=const{Cell::new(interaction::Part::Both)};
+    static SELECTED:Cell<Option<u64>>=const{Cell::new(None)};
     static WINDOW:Cell<HWND>=const{Cell::new(null_mut())};
     static REV:Cell<u64>=const{Cell::new(0)};
     static RESTORE:Cell<bool>=const{Cell::new(false)};
@@ -26,60 +34,77 @@ pub(super) unsafe fn restore() {
     }
 }
 unsafe fn refresh(hwnd: HWND) {
-    if let Some((rev, paused, s)) = interaction::snapshot(REV.get()) {
-        REV.set(rev);
-        let edit = GetDlgItem(hwnd, BODY);
-        SetWindowTextW(
-            GetDlgItem(hwnd, PAUSE),
-            wide(if paused {
-                "恢复记录"
-            } else {
-                "暂停并清空"
-            })
-            .as_ptr(),
-        );
-        SetWindowTextW(
-            edit,
-            wide(if paused {
-                "已暂停记录"
-            } else if s.is_empty() {
-                "暂无记录。测试连接或翻译后，可在这里查看请求和响应。"
-            } else {
-                &s
-            })
-            .as_ptr(),
-        );
-        let end = GetWindowTextLengthW(edit);
-        SendMessageW(edit, EM_SETSEL, end as usize, end as isize);
-        SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+    let Some(s) = interaction::snapshot(REV.get(), SELECTED.get(), PART.get()) else {
+        return;
+    };
+    REV.set(s.revision);
+    let list = GetDlgItem(hwnd, LIST);
+    SendMessageW(list, WM_SETREDRAW, 0, 0);
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    SendMessageW(list, LB_ADDSTRING, 0, w!("全部记录") as isize);
+    let mut pos = 0;
+    for (id, name) in s.items {
+        let index = SendMessageW(list, LB_ADDSTRING, 0, wide(&name).as_ptr() as isize);
+        if index > 0 {
+            SendMessageW(list, LB_SETITEMDATA, index as usize, id as isize);
+            if SELECTED.get() == Some(id) {
+                pos = index as usize;
+            }
+        }
+    }
+    if pos == 0 {
+        SELECTED.set(None);
+    }
+    SendMessageW(list, LB_SETCURSEL, pos, 0);
+    SendMessageW(list, WM_SETREDRAW, 1, 0);
+    InvalidateRect(list, null(), 1);
+    SetWindowTextW(
+        GetDlgItem(hwnd, TOGGLE),
+        if s.paused {
+            w!("恢复记录")
+        } else {
+            w!("暂停记录")
+        },
+    );
+    SetWindowTextW(
+        GetDlgItem(hwnd, NOTE),
+        if s.paused {
+            w!("已暂停记录 · 仅内存")
+        } else {
+            w!("正在记录 · 仅内存 · 含原文及回复")
+        },
+    );
+    let body = if !s.text.is_empty() {
+        &s.text
+    } else if s.paused {
+        "已暂停记录"
+    } else {
+        "暂无记录。测试连接或翻译后，可在这里查看请求和响应。"
+    };
+    SetWindowTextW(GetDlgItem(hwnd, BODY), wide(body).as_ptr());
+    InvalidateRect(hwnd, null(), 1);
+    for id in BOTH..=RESPONSE {
+        InvalidateRect(GetDlgItem(hwnd, id), null(), 1);
     }
 }
 unsafe fn layout(hwnd: HWND) {
     let mut r = RECT::default();
     GetClientRect(hwnd, &mut r);
     let px = |n: i32| n * GetDpiForWindow(hwnd) as i32 / 96;
-    MoveWindow(
-        GetDlgItem(hwnd, BODY),
-        px(12),
-        px(12),
-        r.right - px(24),
-        r.bottom - px(70),
-        1,
-    );
-    for (id, x) in [
-        (CLEAR, px(12)),
-        (PAUSE, px(126)),
-        (CLOSE, r.right - px(116)),
-    ] {
-        MoveWindow(
-            GetDlgItem(hwnd, id),
-            x,
-            r.bottom - px(46),
-            px(104),
-            px(34),
-            1,
-        );
+    let (w, h) = (r.right, r.bottom);
+    let place = |id, x, y, width, height| {
+        MoveWindow(GetDlgItem(hwnd, id), x, y, width, height, 1);
+    };
+    place(LIST, px(14), px(54), px(201), h - px(113));
+    place(BODY, px(227), px(54), w - px(241), h - px(113));
+    place(NOTE, px(16), px(17), px(208), px(29));
+    for (id, x) in [(BOTH, 227), (REQUEST, 314), (RESPONSE, 401)] {
+        place(id, px(x), px(10), px(80), px(33));
     }
+    for (id, x) in [(TOGGLE, 14), (CLEAR, 128), (PAUSE, 242)] {
+        place(id, px(x), h - px(46), px(108), px(33));
+    }
+    place(CLOSE, w - px(108), h - px(46), px(94), px(33));
 }
 unsafe fn font(hwnd: HWND) {
     let f = CreateFontW(
@@ -99,7 +124,7 @@ unsafe fn font(hwnd: HWND) {
         w!("Microsoft YaHei UI"),
     );
     if !f.is_null() {
-        for id in BODY..=CLOSE {
+        for id in BODY..=NOTE {
             SendMessageW(GetDlgItem(hwnd, id), WM_SETFONT, f as usize, 1);
         }
         let old = FONT.replace(f);
@@ -113,6 +138,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_CREATE => {
             for (id, label) in [
                 (BODY, ""),
+                (LIST, ""),
+                (NOTE, ""),
+                (BOTH, "全部"),
+                (REQUEST, "请求"),
+                (RESPONSE, "响应"),
+                (TOGGLE, "暂停记录"),
                 (CLEAR, "清空日志"),
                 (PAUSE, "暂停并清空"),
                 (CLOSE, "关闭"),
@@ -124,7 +155,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | ES_NOHIDESEL) as u32,
                     )
                 } else {
-                    (w!("BUTTON"), 0)
+                    if id == LIST {
+                        (
+                            w!("LISTBOX"),
+                            WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+                        )
+                    } else if id == NOTE {
+                        (w!("STATIC"), 0)
+                    } else {
+                        (w!("BUTTON"), BS_OWNERDRAW as u32)
+                    }
                 };
                 let c = CreateWindowExW(
                     if id == BODY { WS_EX_CLIENTEDGE } else { 0 },
@@ -150,7 +190,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_GETMINMAXINFO => {
             let dpi = GetDpiForWindow(hwnd) as i32;
             (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT {
-                x: 390 * dpi / 96,
+                x: 560 * dpi / 96,
                 y: 240 * dpi / 96,
             };
         }
@@ -169,10 +209,48 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             layout(hwnd);
         }
         WM_SIZE => layout(hwnd),
+        WM_DRAWITEM => {
+            let selected = match PART.get() {
+                interaction::Part::Both => BOTH,
+                interaction::Part::Request => REQUEST,
+                interaction::Part::Response => RESPONSE,
+            };
+            return ui::button(l, w as i32 == CLOSE, w as i32 == selected, ui::BASE);
+        }
+        WM_ERASEBKGND => {
+            let mut r = RECT::default();
+            GetClientRect(hwnd, &mut r);
+            ui::fill(w as HDC, r, ui::BASE);
+            return 1;
+        }
+        WM_CTLCOLORSTATIC => {
+            return if GetDlgCtrlID(l as HWND) == BODY {
+                ui::color(w, ui::PAPER, ui::INK)
+            } else {
+                ui::color(w, ui::BASE, ui::TEAL)
+            };
+        }
+        WM_COMMAND if w >> 16 == LBN_SELCHANGE as usize && (w & 0xffff) == LIST as usize => {
+            let list = GetDlgItem(hwnd, LIST);
+            let pos = SendMessageW(list, LB_GETCURSEL, 0, 0);
+            SELECTED
+                .set((pos > 0).then(|| SendMessageW(list, LB_GETITEMDATA, pos as usize, 0) as u64));
+            REV.set(0);
+            refresh(hwnd);
+        }
         WM_COMMAND if w >> 16 == BN_CLICKED as usize => {
             match (w & 0xffff) as i32 {
                 CLEAR => interaction::clear(),
-                PAUSE => interaction::toggle_pause(),
+                PAUSE => interaction::pause(true),
+                TOGGLE => interaction::pause(false),
+                BOTH..=RESPONSE => {
+                    PART.set(match w as i32 {
+                        REQUEST => interaction::Part::Request,
+                        RESPONSE => interaction::Part::Response,
+                        _ => interaction::Part::Both,
+                    });
+                    REV.set(0);
+                }
                 CLOSE => {
                     SendMessageW(hwnd, WM_CLOSE, 0, 0);
                     return 0;
@@ -183,6 +261,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_TIMER => refresh(hwnd),
         WM_CLOSE => {
+            PART.set(interaction::Part::Both);
+            SELECTED.set(None);
+            SendMessageW(GetDlgItem(hwnd, LIST), LB_RESETCONTENT, 0, 0);
             KillTimer(hwnd, 1);
             ShowWindow(hwnd, SW_HIDE);
             SetWindowTextW(GetDlgItem(hwnd, BODY), w!(""));
@@ -236,8 +317,8 @@ pub(super) unsafe fn toggle() {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            740 * dpi / 96,
-            470 * dpi / 96,
+            800 * dpi / 96,
+            510 * dpi / 96,
             null_mut(),
             null_mut(),
             instance,

@@ -7,6 +7,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
 mod editor;
 mod log;
 mod settings;
+mod ui;
 mod worker;
 use super::Area;
 use std::{
@@ -211,9 +212,13 @@ impl Overlay {
 
     fn label(&self, r: Area) -> Area {
         Area {
-            x: r.x.min((self.frame.area.w - 180).max(0)),
-            y: (r.y - 24).max(0),
-            w: 180,
+            x: r.x.min((self.frame.area.w - 260).max(0)),
+            y: if r.y >= 24 {
+                r.y - 24
+            } else {
+                (r.y + r.h + 2).min((self.frame.area.h - 24).max(0))
+            },
+            w: 260,
             h: 24,
         }
     }
@@ -245,10 +250,10 @@ impl Overlay {
         }
         if let Some(r) = next {
             r.border().outside(old, &mut update);
-            let brush = CreateSolidBrush(0x00e6b500);
+            let brush = CreateSolidBrush(0x00c8c000);
             FrameRect(dc, &r.border().rect(), brush);
             DeleteObject(brush);
-            let label = wide(&format!(" {} × {} px ", r.w, r.h));
+            let label = wide(&format!(" {} × {} px    ·    Esc / 右键取消 ", r.w, r.h));
             let pos = self.label(r);
             SetBkColor(dc, 0x0034251c);
             SetTextColor(dc, 0xffffff);
@@ -271,6 +276,7 @@ impl Overlay {
 thread_local! {
     static OVERLAY:RefCell<Option<Overlay>>=const {RefCell::new(None)};
     static PREVIEW:RefCell<Option<Bitmap>>=const {RefCell::new(None)};
+    static HOST:Cell<HWND>=const {Cell::new(null_mut())};
     static VIEW:Cell<HWND>=const {Cell::new(null_mut())};
     static RESTART:Cell<u32>=const {Cell::new(0)};
     static KEY:Cell<u8>=const {Cell::new(0)};
@@ -321,23 +327,20 @@ unsafe fn menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    AppendMenuW(menu, MF_STRING, 1, w!("框选截图"));
-    AppendMenuW(menu, MF_STRING, 3, w!("翻译设置…"));
-    AppendMenuW(menu, MF_STRING, 4, w!("立即锁定"));
-    AppendMenuW(menu, MF_STRING, 5, w!("主密码与凭据…"));
+    let key = KEY.get();
+    let label = if key == 0 {
+        "框选截图".to_owned()
+    } else {
+        format!("框选截图\tCtrl + Alt + {}", key as char)
+    };
+    AppendMenuW(menu, MF_STRING, 1, wide(&label).as_ptr());
+    AppendMenuW(menu, MF_STRING, 3, w!("设置…"));
+    AppendMenuW(menu, MF_STRING, 6, w!("API 日志…"));
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    for key in *b"QSW" {
-        let label = wide(&format!("Ctrl + Alt + {}", key as char));
-        AppendMenuW(
-            menu,
-            if KEY.get() == key {
-                MF_CHECKED
-            } else {
-                MF_STRING
-            },
-            key as usize,
-            label.as_ptr(),
-        );
+    if settings::locked() {
+        AppendMenuW(menu, MF_STRING, 5, w!("解锁翻译…"));
+    } else {
+        AppendMenuW(menu, MF_STRING, 4, w!("立即锁定"));
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, 2, w!("退出 ScreenTrans"));
@@ -355,7 +358,11 @@ unsafe fn menu(hwnd: HWND) {
     );
     DestroyMenu(menu);
     PostMessageW(hwnd, WM_NULL, 0, 0);
+    if command != 0 && settings::welcoming() {
+        settings::dismiss_welcome();
+    }
     match command {
+        6 => log::toggle(),
         3 => settings::open(),
         4 => settings::lock(),
         5 => settings::unlock_form(),
@@ -365,19 +372,12 @@ unsafe fn menu(hwnd: HWND) {
         2 => {
             DestroyWindow(hwnd);
         }
-        0 => {}
-        _ => {
-            let key = command as u8;
-            if !register(hwnd, key) {
-                warn("快捷键已被占用。请选择其他组合。")
-            } else if config().is_none_or(|p| std::fs::write(p, [key]).is_err()) {
-                warn("程序目录不可写，快捷键仅在本次运行中生效。")
-            }
-        }
+        _ => {}
     }
 }
 
 unsafe fn start(hwnd: HWND) {
+    settings::dismiss_welcome();
     if settings::visible() {
         settings::open();
         return;
@@ -624,13 +624,14 @@ pub fn run() {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            760,
-            600,
+            646 * GetDpiForSystem() as i32 / 96,
+            575 * GetDpiForSystem() as i32 / 96,
             null_mut(),
             null_mut(),
             instance,
             null(),
         );
+        HOST.set(hwnd);
         VIEW.set(viewer);
         RESTART.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         if hwnd.is_null() || viewer.is_null() || !tray(hwnd, NIM_ADD) {
@@ -654,6 +655,9 @@ pub fn run() {
             .unwrap_or(b'Q');
         if !register(hwnd, key) {
             warn("快捷键注册失败。请右键托盘图标更换快捷键，或左键单击图标截图。")
+        }
+        if KEY.get() != 0 && config().is_some_and(|p| !p.exists()) && settings::first_run() {
+            settings::welcome();
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
