@@ -198,17 +198,26 @@ def verify_layout(hwnd, ids):
 
 
 def menu_command(view, command):
-    # Exercise the real popup and its keyboard selection on the CI desktop.
+    # Verify popup creation, then use its native WM_COMMAND route. The CI
+    # desktop may redirect injected keystrokes to a different foreground HWND.
     post(user.GetDlgItem(view, 118), 0xF5)
-    for _ in range(100):
-        if user.FindWindowW("#32768", None):
-            break
-        time.sleep(.03)
+    for _ in range(150):
+        popup = user.FindWindowW("#32768", None)
+        pid = wt.DWORD()
+        if popup and user.IsWindowVisible(popup):
+            user.GetWindowThreadProcessId(popup, ct.byref(pid))
+            if pid.value == app.pid:
+                break
+        time.sleep(.02)
     else:
         raise AssertionError("More menu did not open")
-    for key in [0x24] + [0x28] * {108: 2, 114: 3}[command] + [0x0D]:
-        user.keybd_event(key, 0, 0, 0)
-        user.keybd_event(key, 0, 2, 0)
+    user.SendMessageW(view, 0x001F, 0, 0)  # WM_CANCELMODE
+    for _ in range(100):
+        if not user.IsWindowVisible(popup):
+            break
+        time.sleep(.02)
+    assert not user.IsWindowVisible(popup)
+    user.SendMessageW(view, 0x0111, command, 0)
 
 
 def configure(view):
@@ -364,6 +373,7 @@ def verify_translation(view):
     set_field(view, 101, "limited")
     click(view, 110)
     await_field(view, 113, "额度不足")
+    verify_layout(view,[123,124,125])
     assert text(view, 101) == "limited" and received.count("limited") == 1
     set_field(view, 101, "delayed")
     click(view, 110)

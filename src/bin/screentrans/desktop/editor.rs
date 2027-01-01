@@ -31,6 +31,9 @@ const AGAIN: i32 = 119;
 const LOCK: i32 = 120;
 const STATE: i32 = 121;
 const FOOT: i32 = 122;
+const HELP: i32 = 123;
+const OPEN_SERVICE: i32 = 124;
+const OPEN_LOG: i32 = 125;
 const COPY_TIMER: usize = 45;
 const DETECT_TIMER: usize = 44;
 const TIMER: usize = 42;
@@ -97,6 +100,9 @@ unsafe fn create(view: HWND) -> bool {
         (TOGGLE, w!("BUTTON"), "原始 OCR", WS_TABSTOP),
         (COPY, w!("BUTTON"), "复制文字", WS_TABSTOP),
         (FOOT, w!("STATIC"), "", 0),
+        (HELP, w!("STATIC"), "", 1), // SS_CENTER
+        (OPEN_SERVICE, w!("BUTTON"), "配置翻译服务…", WS_TABSTOP),
+        (OPEN_LOG, w!("BUTTON"), "查看 API 日志", WS_TABSTOP),
         (STATE, w!("BUTTON"), "本机识别", WS_TABSTOP),
         (MORE, w!("BUTTON"), "•••", WS_TABSTOP),
         (
@@ -115,13 +121,25 @@ unsafe fn create(view: HWND) -> bool {
                 | style
                 | if matches!(
                     id,
-                    STATE | TOGGLE | COPY | COPY_RESULT | SETTINGS | TRANSLATE | MORE
+                    STATE
+                        | TOGGLE
+                        | COPY
+                        | COPY_RESULT
+                        | SETTINGS
+                        | TRANSLATE
+                        | MORE
+                        | OPEN_SERVICE
+                        | OPEN_LOG
                 ) {
                     BS_OWNERDRAW as u32
                 } else {
                     0
                 }
-                | if id == RAW { 0 } else { WS_VISIBLE },
+                | if matches!(id, RAW | HELP | OPEN_SERVICE | OPEN_LOG) {
+                    0
+                } else {
+                    WS_VISIBLE
+                },
             0,
             0,
             1,
@@ -159,7 +177,7 @@ unsafe fn set_font(view: HWND) {
     let font = ui::font(view, 14);
     let body = ui::font(view, 17);
     if !font.is_null() {
-        for id in EDIT..=FOOT {
+        for id in EDIT..=OPEN_LOG {
             let h = child(view, id);
             if !h.is_null() {
                 SendMessageW(
@@ -247,6 +265,13 @@ unsafe fn layout(view: HWND) {
         w - px(40),
         b.bottom - b.top - px(51),
     );
+    let center = (b.bottom + b.top + px(38)) / 2;
+    place(HELP, px(34), center - px(32), w - px(68), px(24));
+    place(OPEN_SERVICE, w / 2 - px(76), center, px(152), px(32));
+    place(OPEN_LOG, w / 2 + px(8), center, px(146), px(32));
+    if IsWindowVisible(child(view, OPEN_LOG)) != 0 {
+        place(OPEN_SERVICE, w / 2 - px(154), center, px(146), px(32));
+    }
     place(STATE, px(14), h - px(48), px(109), px(36));
     place(FOOT, px(138), h - px(40), w - px(354), px(24));
     place(TRANSLATE, w - px(207), h - px(48), px(192), px(36));
@@ -270,9 +295,9 @@ unsafe fn more(view: HWND) {
     for (id, label) in [
         (AGAIN, "再次框选"),
         (IMAGE, "复制截图"),
-        (RETRY, "重新识别"),
+        (RETRY, "重新识别(&R)"),
         (0, ""),
-        (LOG, "API 日志…"),
+        (LOG, "API 日志(&L)…"),
         (LOCK, "立即锁定"),
     ] {
         let flags = if id == 0 {
@@ -284,9 +309,10 @@ unsafe fn more(view: HWND) {
         };
         AppendMenuW(menu, flags, id as usize, wide(label).as_ptr());
     }
-    let id = TrackPopupMenu(
+    SetForegroundWindow(view);
+    TrackPopupMenu(
         menu,
-        TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
+        TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
         r.right,
         r.bottom,
         0,
@@ -294,9 +320,6 @@ unsafe fn more(view: HWND) {
         null(),
     );
     DestroyMenu(menu);
-    if id > 0 {
-        command(view, id)
-    }
 }
 unsafe fn restore_copy(view: HWND) {
     KillTimer(view, COPY_TIMER);
@@ -382,6 +405,7 @@ unsafe fn done(view: HWND, result: Output) {
     let lang = detect(view, &result.clean);
     if result.clean.trim().is_empty() {
         translation_idle(view);
+        caption(view, FOOT, "未检测到文字");
     } else if result.review || lang == Language::NoText {
         translation_idle(view);
         caption(
@@ -480,7 +504,38 @@ pub(super) unsafe fn show(view: HWND, crop: Area) {
     }
     submit(view);
 }
+// Keep guidance outside the read-only output so it can never be copied as a translation.
+unsafe fn guidance(view: HWND, error: bool) {
+    ShowWindow(child(view, TRANSLATED), SW_HIDE);
+    caption(
+        view,
+        HELP,
+        if error {
+            "原文已保留，检查接口后可重试。"
+        } else {
+            "文字已在本机识别，连接翻译服务后可在这里查看译文。"
+        },
+    );
+    caption(
+        view,
+        OPEN_SERVICE,
+        if error {
+            "检查设置…"
+        } else {
+            "配置翻译服务…"
+        },
+    );
+    ShowWindow(child(view, OPEN_LOG), if error { SW_SHOW } else { SW_HIDE });
+    ShowWindow(child(view, OPEN_SERVICE), SW_SHOW);
+    ShowWindow(child(view, HELP), SW_SHOW);
+    layout(view);
+}
 unsafe fn invalidate(view: HWND) {
+    for id in [HELP, OPEN_SERVICE, OPEN_LOG] {
+        ShowWindow(child(view, id), SW_HIDE);
+    }
+    ShowWindow(child(view, TRANSLATED), SW_SHOW);
+
     KillTimer(view, TRANSLATION_TIMER);
     REQUEST.set(None);
     caption(view, STATE, "再次框选");
@@ -527,6 +582,14 @@ unsafe fn translation_idle(view: HWND) {
         },
     );
     caption(view, TRANSLATION_STATUS, &label);
+    if !locked
+        && GetFocus() != child(view, EDIT)
+        && settings::service().is_none()
+        && IsWindowVisible(view) != 0
+        && GetWindowTextLengthW(child(view, EDIT)) > 0
+    {
+        guidance(view, false);
+    }
 }
 
 pub(super) unsafe fn settings_changed(view: HWND) {
@@ -629,6 +692,7 @@ unsafe fn poll_translation(view: HWND) {
             EnableWindow(child(view, COPY_RESULT), 1);
         }
         Err(error) => {
+            guidance(view, true);
             caption(view, FOOT, "翻译失败  ·  原文已保留");
             caption(view, TRANSLATE, "重试  Ctrl+Enter");
             caption(view, TRANSLATION_STATUS, &format!("译文  ·  {error}"));
@@ -649,8 +713,8 @@ unsafe fn command(view: HWND, id: i32) {
         LOCK => settings::lock(),
 
         TRANSLATE => translate(view),
-        LOG => log::toggle(),
-        SETTINGS => settings::open(),
+        LOG | OPEN_LOG => log::toggle(),
+        SETTINGS | OPEN_SERVICE => settings::open(),
         PIN => {
             let top = SendMessageW(child(view, PIN), BM_GETCHECK, 0, 0) != 0;
             SetWindowPos(
@@ -784,6 +848,9 @@ pub(super) unsafe extern "system" fn procedure(
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
             let id = GetDlgCtrlID(l as HWND);
+            if id == HELP {
+                return ui::color(w, ui::PAPER, 0x776553);
+            }
             if id == FOOT {
                 return ui::color(w, ui::RAIL, ui::TEAL);
             }
@@ -806,7 +873,7 @@ pub(super) unsafe extern "system" fn procedure(
                 l,
                 w == TRANSLATE as usize,
                 false,
-                if matches!(w as i32, SETTINGS | MORE) {
+                if matches!(w as i32, SETTINGS | MORE | OPEN_SERVICE | OPEN_LOG) {
                     ui::BASE
                 } else if matches!(w as i32, TRANSLATE | STATE) {
                     ui::RAIL
@@ -871,6 +938,7 @@ pub(super) unsafe extern "system" fn procedure(
                 );
             }
         }
+        // Both menu commands and button clicks carry zero in the high word.
         WM_COMMAND if w >> 16 == BN_CLICKED as usize => command(hwnd, (w & 0xffff) as i32),
         WM_CLOSE => {
             settings::dismiss_prompt();

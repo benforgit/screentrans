@@ -807,7 +807,7 @@ unsafe fn layout(hwnd: HWND) {
         let (x, y, width, height) = match id {
             HEADING if first => (25, 19, 423, 34),
             DEST if quick => (20, 15, 420, 50),
-            234 if quick => (20, 78, 100, 24),
+            234 if quick => (20, 78, 88, 24),
             CURRENT if quick => (118, 74, 322, 32),
             INFO if quick => (20, 117, 420, 53),
             UNLOCK if quick => (164, 177, 110, 35),
