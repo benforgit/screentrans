@@ -30,6 +30,7 @@ const MORE: i32 = 118;
 const AGAIN: i32 = 119;
 const LOCK: i32 = 120;
 const STATE: i32 = 121;
+const FOOT: i32 = 122;
 const COPY_TIMER: usize = 45;
 const DETECT_TIMER: usize = 44;
 const TIMER: usize = 42;
@@ -95,6 +96,7 @@ unsafe fn create(view: HWND) -> bool {
         ),
         (TOGGLE, w!("BUTTON"), "原始 OCR", WS_TABSTOP),
         (COPY, w!("BUTTON"), "复制文字", WS_TABSTOP),
+        (FOOT, w!("STATIC"), "", 0),
         (STATE, w!("BUTTON"), "本机识别", WS_TABSTOP),
         (MORE, w!("BUTTON"), "•••", WS_TABSTOP),
         (
@@ -157,7 +159,7 @@ unsafe fn set_font(view: HWND) {
     let font = ui::font(view, 14);
     let body = ui::font(view, 17);
     if !font.is_null() {
-        for id in EDIT..=STATE {
+        for id in EDIT..=FOOT {
             let h = child(view, id);
             if !h.is_null() {
                 SendMessageW(
@@ -245,7 +247,8 @@ unsafe fn layout(view: HWND) {
         w - px(40),
         b.bottom - b.top - px(51),
     );
-    place(STATE, px(14), h - px(48), px(194), px(36));
+    place(STATE, px(14), h - px(48), px(109), px(36));
+    place(FOOT, px(138), h - px(40), w - px(354), px(24));
     place(TRANSLATE, w - px(207), h - px(48), px(192), px(36));
     InvalidateRect(view, null(), 1);
 }
@@ -368,7 +371,14 @@ unsafe fn done(view: HWND, result: Output) {
     busy(view, false);
     caption(view, RAW, &result.raw.replace('\n', "\r\n"));
     caption(view, EDIT, &result.clean.replace('\n', "\r\n"));
-    caption(view, STATUS, &format!("原文  ·  {}", result.status));
+    caption(
+        view,
+        STATUS,
+        &format!(
+            "原文  ·  {}",
+            result.status.replace("本地识别完成   ·   ", "")
+        ),
+    );
     let lang = detect(view, &result.clean);
     if result.clean.trim().is_empty() {
         translation_idle(view);
@@ -474,6 +484,7 @@ unsafe fn invalidate(view: HWND) {
     KillTimer(view, TRANSLATION_TIMER);
     REQUEST.set(None);
     caption(view, STATE, "再次框选");
+    caption(view, FOOT, "");
     restore_copy(view);
     caption(view, TRANSLATE, "翻译  Ctrl+Enter");
     caption(view, TRANSLATED, "");
@@ -504,6 +515,17 @@ unsafe fn translation_idle(view: HWND) {
     } else {
         "译文  ·  仅本机识别，配置翻译服务后即可翻译".into()
     };
+    caption(
+        view,
+        FOOT,
+        if locked {
+            "已锁定"
+        } else if settings::service().is_some() {
+            "待翻译  ·  尚未发送"
+        } else {
+            "仅本机识别"
+        },
+    );
     caption(view, TRANSLATION_STATUS, &label);
 }
 
@@ -560,6 +582,7 @@ unsafe fn translate(view: HWND) {
     settings::touch();
     match Request::start(service, source.clone()) {
         Ok(req) if SetTimer(view, TRANSLATION_TIMER, 50, None) != 0 => {
+            caption(view, FOOT, "正在翻译…");
             caption(view, STATE, "取消翻译");
             STARTED.set(Some(std::time::Instant::now()));
             REQUEST.set(Some((source, req)));
@@ -582,6 +605,7 @@ unsafe fn poll_translation(view: HWND) {
     };
     KillTimer(view, TRANSLATION_TIMER);
     caption(view, STATE, "再次框选");
+    caption(view, FOOT, "");
     if control_text(child(view, EDIT)).replace("\r\n", "\n") != sent {
         translation_idle(view);
         return;
@@ -599,15 +623,13 @@ unsafe fn poll_translation(view: HWND) {
                 .take()
                 .map(|t| t.elapsed().as_millis())
                 .unwrap_or_default();
+            caption(view, FOOT, &format!("✓  已翻译  ·  {ms} ms"));
             caption(view, TRANSLATE, "重新翻译  Ctrl+Enter");
-            caption(
-                view,
-                TRANSLATION_STATUS,
-                &format!("译文  ·  {target}   ·   {ms} ms"),
-            );
+            caption(view, TRANSLATION_STATUS, &format!("译文  ·  {target}"));
             EnableWindow(child(view, COPY_RESULT), 1);
         }
         Err(error) => {
+            caption(view, FOOT, "翻译失败  ·  原文已保留");
             caption(view, TRANSLATE, "重试  Ctrl+Enter");
             caption(view, TRANSLATION_STATUS, &format!("译文  ·  {error}"));
         }
@@ -617,17 +639,15 @@ unsafe fn poll_translation(view: HWND) {
 unsafe fn command(view: HWND, id: i32) {
     match id {
         MORE => more(view),
-        STATE if !REQUEST.with_borrow(Option::is_some) => {
-            PostMessageW(HOST.get(), START, 0, 0);
-        }
-        AGAIN => {
-            PostMessageW(HOST.get(), START, 0, 0);
-        }
-        LOCK => settings::lock(),
         STATE if REQUEST.with_borrow(Option::is_some) => {
             invalidate(view);
             translation_idle(view);
         }
+        STATE | AGAIN => {
+            PostMessageW(HOST.get(), START, 0, 0);
+        }
+        LOCK => settings::lock(),
+
         TRANSLATE => translate(view),
         LOG => log::toggle(),
         SETTINGS => settings::open(),
@@ -764,6 +784,9 @@ pub(super) unsafe extern "system" fn procedure(
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
             let id = GetDlgCtrlID(l as HWND);
+            if id == FOOT {
+                return ui::color(w, ui::RAIL, ui::TEAL);
+            }
             return ui::color(
                 w,
                 if matches!(id, ARROW | PIN) {

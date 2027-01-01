@@ -276,10 +276,45 @@ impl Overlay {
 thread_local! {
     static OVERLAY:RefCell<Option<Overlay>>=const {RefCell::new(None)};
     static PREVIEW:RefCell<Option<Bitmap>>=const {RefCell::new(None)};
+    static ICON:Cell<HICON>=const{Cell::new(null_mut())};
     static HOST:Cell<HWND>=const {Cell::new(null_mut())};
     static VIEW:Cell<HWND>=const {Cell::new(null_mut())};
     static RESTART:Cell<u32>=const {Cell::new(0)};
     static KEY:Cell<u8>=const {Cell::new(0)};
+}
+
+// A small opaque T with crop marks, rendered once for tray and window icons.
+unsafe fn app_icon() -> HICON {
+    let mut pixels = [0u32; 32 * 32];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let (u, v) = (x.min(31 - x), y.min(31 - y));
+            let bracket = ((4..=5).contains(&u) && (4..=10).contains(&v))
+                || ((4..=5).contains(&v) && (4..=10).contains(&u));
+            let glyph = (u >= 9 && (10..=12).contains(&y))
+                || (u >= 14 && (10..=22).contains(&y))
+                || (u >= 11 && (21..=22).contains(&y));
+            pixels[(31 - y) * 32 + x] = if bracket || glyph {
+                0xffffffff
+            } else {
+                0xff006c69
+            };
+        }
+    }
+    let icon = CreateIcon(
+        GetModuleHandleW(null()),
+        32,
+        32,
+        1,
+        32,
+        [0u8; 128].as_ptr(),
+        pixels.as_ptr().cast(),
+    );
+    if icon.is_null() {
+        LoadIconW(null_mut(), IDI_APPLICATION)
+    } else {
+        icon
+    }
 }
 
 unsafe fn tray(hwnd: HWND, action: u32) -> bool {
@@ -289,7 +324,7 @@ unsafe fn tray(hwnd: HWND, action: u32) -> bool {
         uID: 1,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: TRAY,
-        hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+        hIcon: ICON.get(),
         ..Default::default()
     };
     let label = wide("ScreenTrans · 单击截图，右键菜单");
@@ -377,7 +412,10 @@ unsafe fn menu(hwnd: HWND) {
 }
 
 unsafe fn start(hwnd: HWND) {
-    settings::dismiss_welcome();
+    if settings::welcoming() {
+        settings::dismiss_welcome();
+        DwmFlush();
+    }
     if settings::visible() {
         settings::open();
         return;
@@ -591,7 +629,9 @@ pub fn run() {
             hCursor: LoadCursorW(null_mut(), IDC_CROSS),
             ..Default::default()
         };
+        ICON.set(app_icon());
         let viewer = WNDCLASSW {
+            hIcon: ICON.get(),
             lpszClassName: view,
             lpfnWndProc: Some(editor::procedure),
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),

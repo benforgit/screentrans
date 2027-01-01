@@ -44,6 +44,7 @@ thread_local! {
     pub(super) static SESSION_MONITOR:Cell<bool>=const{Cell::new(false)};
     static WINDOW:Cell<HWND>=const {Cell::new(null_mut())};
     static SERVICE:RefCell<Option<Service>>=const{RefCell::new(None)};
+    static TITLE_FONT:Cell<HFONT>=const{Cell::new(null_mut())};
     static FONT:Cell<HFONT>=const{Cell::new(null_mut())};
     static PROBE:RefCell<Option<Request>>=const{RefCell::new(None)};
 }
@@ -119,7 +120,7 @@ pub(super) unsafe fn prompt(manual: bool) {
         }
         return;
     }
-    show(true);
+    show(true, false);
     if visible() {
         PROMPTED.set(true);
     }
@@ -366,6 +367,10 @@ unsafe fn apply(hwnd: HWND, api: Service) {
 unsafe fn page(hwnd: HWND, which: i32) {
     let last = SECTION.replace(which);
     let exists = stored();
+    if last == UPDATE && which != UPDATE {
+        set(hwnd, TOKEN, "");
+        SendMessageW(GetDlgItem(hwnd, TOKEN), EM_EMPTYUNDOBUFFER, 0, 0);
+    }
     if last != which {
         for id in [CURRENT, NEW, CONFIRM] {
             set(hwnd, id, "");
@@ -472,6 +477,9 @@ unsafe fn page(hwnd: HWND, which: i32) {
         ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
     }
     if !compact {
+        for id in [GENERAL, API, PAGE, SECURITY] {
+            InvalidateRect(GetDlgItem(hwnd, id), null(), 1);
+        }
         if which == UPDATE {
             set(hwnd, KEY_LABEL, "新 API Token");
         } else if which == ADDRESS {
@@ -533,17 +541,7 @@ pub(super) fn welcoming() -> bool {
     SECTION.get() == WELCOME
 }
 pub(super) unsafe fn welcome() {
-    dismiss_welcome();
-    show(false);
-    let hwnd = WINDOW.get();
-    if hwnd.is_null() {
-        return;
-    }
-    page(hwnd, WELCOME);
-    SetWindowTextW(hwnd, w!("欢迎使用 ScreenTrans"));
-    resize(hwnd, 470, 246);
-    layout(hwnd);
-    SetFocus(GetDlgItem(hwnd, TRY));
+    show(false, true);
 }
 unsafe fn resize(hwnd: HWND, width: i32, height: i32) {
     let dpi = GetDpiForWindow(hwnd);
@@ -592,6 +590,7 @@ unsafe fn action(hwnd: HWND, id: i32) {
     match id {
         TRY => {
             close(hwnd);
+            DwmFlush();
             PostMessageW(HOST.get(), START, 0, 0);
         }
         SETUP => {
@@ -653,15 +652,17 @@ unsafe fn action(hwnd: HWND, id: i32) {
         DISABLE => lock(),
         TEST | APPLY => {
             if id == APPLY {
-                if !save_shortcut(hwnd) {
-                    return;
-                }
                 if encrypted(hwnd) {
                     page(hwnd, if stored() { UPDATE } else { CHANGE });
                     return;
                 }
-                if matches!(SECTION.get(), GENERAL | SECURITY) && service().is_none() {
-                    let mut prefs = read();
+                if matches!(SECTION.get(), GENERAL | SECURITY)
+                    && service().is_none()
+                    && GetWindowTextLengthW(GetDlgItem(hwnd, TOKEN)) == 0
+                    && control_text(GetDlgItem(hwnd, ADDRESS)) == read().endpoint
+                    && control_text(GetDlgItem(hwnd, MODEL)) == read().model
+                {
+                    let old = read();
                     let current = match preferences(hwnd) {
                         Ok(p) => p,
                         Err(e) => {
@@ -669,11 +670,16 @@ unsafe fn action(hwnd: HWND, id: i32) {
                             return;
                         }
                     };
-                    prefs.automatic = current.automatic;
-                    prefs.target = current.target;
-                    prefs.idle_minutes = current.idle_minutes;
+                    if old.advanced != current.advanced {
+                        set(hwnd, INFO, "请在翻译服务页验证模型设置后应用。");
+                        return;
+                    }
+                    let prefs = current;
                     if prefs.target.is_empty() {
                         set(hwnd, INFO, "请填写默认目标语言");
+                        return;
+                    }
+                    if !save_shortcut(hwnd) {
                         return;
                     }
                     if file().is_none_or(|p| {
@@ -696,6 +702,9 @@ unsafe fn action(hwnd: HWND, id: i32) {
                 }
             };
             if id == APPLY {
+                if !save_shortcut(hwnd) {
+                    return;
+                }
                 apply(hwnd, api);
                 return;
             }
@@ -720,6 +729,7 @@ unsafe fn layout(hwnd: HWND) {
     let dpi = GetDpiForWindow(hwnd) as i32;
     let px = |n: i32| n * dpi / 96;
     let font = ui::font(hwnd, 14);
+    let heading = ui::font(hwnd, 19);
     let section = SECTION.get();
     let quick = QUICK.get();
     let first = section == WELCOME;
@@ -733,7 +743,7 @@ unsafe fn layout(hwnd: HWND) {
         (LABEL_KEY, 181, 75, 190, 24),
         (SHORTCUT, 419, 72, 236, 175),
         (214, 181, 138, 200, 24),
-        (TARGET, 419, 134, 236, 30),
+        (TARGET, 419, 134, 236, 285),
         (AUTO, 181, 204, 470, 28),
         (DESCRIPTION, 181, 250, 470, 86),
         (212, 181, 61, 480, 22),
@@ -744,7 +754,7 @@ unsafe fn layout(hwnd: HWND) {
         (TOKEN, 181, 219, 474, 30),
         (STORE_LABEL, 181, 270, 133, 24),
         (STORAGE, 314, 266, 341, 150),
-        (215, 181, 316, 475, 46),
+        (215, 181, 313, 475, 32),
         (INFO, 16, 397, 430, 50),
         (DEST, 181, 56, 474, 48),
         (234, 181, 115, 130, 23),
@@ -773,7 +783,7 @@ unsafe fn layout(hwnd: HWND) {
         (INSERT_DST, 282, 291, 90, 32),
         (DEFAULTS, 539, 291, 117, 32),
         (223, 181, 335, 475, 45),
-        (TEST, 181, 358, 105, 30),
+        (TEST, 181, 350, 105, 32),
         (DISABLE, 536, 350, 118, 32),
         (CANCEL_FORM, 451, 402, 68, 34),
         (APPLY, 528, 402, 135, 34),
@@ -783,7 +793,16 @@ unsafe fn layout(hwnd: HWND) {
     ] {
         let h = GetDlgItem(hwnd, id);
         if !font.is_null() {
-            SendMessageW(h, WM_SETFONT, font as usize, 1);
+            SendMessageW(
+                h,
+                WM_SETFONT,
+                if id == HEADING && !heading.is_null() {
+                    heading
+                } else {
+                    font
+                } as usize,
+                1,
+            );
         }
         let (x, y, width, height) = match id {
             HEADING if first => (25, 19, 423, 34),
@@ -803,6 +822,7 @@ unsafe fn layout(hwnd: HWND) {
         };
         MoveWindow(h, px(x), px(y), px(width), px(height), 1);
     }
+    ui::replace_font(&TITLE_FONT, heading);
     if !font.is_null() {
         let old = FONT.replace(font);
         if !old.is_null() {
@@ -844,7 +864,7 @@ unsafe fn create(hwnd: HWND) -> bool {
         (TARGET, ""),
         (KEY_LABEL, ""),
         (TOKEN, ""),
-        (AUTO, "截图后自动将整理的原文发送到上述地址翻译"),
+        (AUTO, "截图后自动将整理好的原文发送到已配置的服务"),
         (215, "仅发送文字。测试连接会发送固定短句，可能产生费用。"),
         (INFO, ""),
         (SECURITY, "安全与凭据"),
@@ -860,7 +880,7 @@ unsafe fn create(hwnd: HWND) -> bool {
         (234, "当前主密码"),
         (235, "新主密码"),
         (236, "确认新主密码"),
-        (237, "未使用翻译时自动锁定（分钟）"),
+        (237, "自动锁定（1–1440 分钟）"),
         (HINT, ""),
         (PAGE, "模型与提示词"),
         (LOG, "API 日志"),
@@ -883,7 +903,12 @@ unsafe fn create(hwnd: HWND) -> bool {
         (APPLY, "应用设置"),
     ] {
         let edit = (ADDRESS..=TARGET).contains(&id) || matches!(id, TEMP | PROMPT | CURRENT..=IDLE);
-        let (class, style) = if matches!(id, MODE | SHORTCUT | STORAGE) {
+        let (class, style) = if id == TARGET {
+            (
+                w!("COMBOBOX"),
+                WS_TABSTOP | WS_VSCROLL | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
+            )
+        } else if matches!(id, MODE | SHORTCUT | STORAGE) {
             (
                 w!("COMBOBOX"),
                 WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
@@ -920,7 +945,11 @@ unsafe fn create(hwnd: HWND) -> bool {
             (w!("STATIC"), if id == DEST { SS_NOPREFIX } else { 0 })
         };
         let control = CreateWindowExW(
-            if edit { WS_EX_CLIENTEDGE } else { 0 },
+            if edit && id != TARGET {
+                WS_EX_CLIENTEDGE
+            } else {
+                0
+            },
             class,
             wide(label).as_ptr(),
             WS_CHILD | WS_VISIBLE | style,
@@ -935,6 +964,12 @@ unsafe fn create(hwnd: HWND) -> bool {
         );
         if control.is_null() {
             return false;
+        }
+        if id == TARGET {
+            for label in screentrans_ocr::language::TARGETS {
+                SendMessageW(control, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+            }
+            SendMessageW(control, CB_LIMITTEXT, 48, 0);
         }
         if matches!(id, SHORTCUT | STORAGE) {
             let items: &[&str] = if id == SHORTCUT {
@@ -951,7 +986,7 @@ unsafe fn create(hwnd: HWND) -> bool {
                 SendMessageW(control, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
             }
         }
-        if edit {
+        if edit && id != TARGET {
             SendMessageW(
                 control,
                 EM_SETLIMITTEXT,
@@ -1073,6 +1108,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_CLOSE => close(hwnd),
         WM_DESTROY => {
+            let heading = TITLE_FONT.take();
+            if !heading.is_null() {
+                DeleteObject(heading);
+            }
             let font = FONT.replace(null_mut());
             if !font.is_null() {
                 DeleteObject(font);
@@ -1124,9 +1163,9 @@ pub(super) unsafe fn key(msg: &MSG) -> bool {
 
 pub(super) unsafe fn open() {
     dismiss_welcome();
-    show(false);
+    show(false, false);
 }
-unsafe fn show(quick: bool) {
+unsafe fn show(quick: bool, welcome: bool) {
     let mut hwnd = WINDOW.get();
     if hwnd.is_null() {
         let instance = GetModuleHandleW(null());
@@ -1135,6 +1174,7 @@ unsafe fn show(quick: bool) {
             hInstance: instance,
             lpszClassName: class,
             lpfnWndProc: Some(procedure),
+            hIcon: ICON.get(),
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
@@ -1256,7 +1296,11 @@ unsafe fn show(quick: bool) {
                 "按回车解锁并翻译当前原文。暂不发送请点「仅解锁」。\r\n取消后仍可离线识别和编辑。",
             );
         }
-        if quick {
+        if welcome {
+            page(hwnd, WELCOME);
+            SetWindowTextW(hwnd, w!("欢迎使用 ScreenTrans"));
+            resize(hwnd, 470, 246);
+        } else if quick {
             resize(hwnd, 460, 231);
         } else {
             resize(hwnd, 680, 452);
@@ -1269,7 +1313,9 @@ unsafe fn show(quick: bool) {
     }
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE);
     SetForegroundWindow(hwnd);
-    if QUICK.get() {
+    if welcome {
+        SetFocus(GetDlgItem(hwnd, TRY));
+    } else if QUICK.get() {
         SetFocus(GetDlgItem(hwnd, CURRENT));
     } else if IsWindowVisible(GetDlgItem(hwnd, ADDRESS)) != 0 {
         SetFocus(GetDlgItem(hwnd, ADDRESS));

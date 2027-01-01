@@ -178,6 +178,25 @@ def click(view, control):
     user.SendMessageW(button, 0xF5, 0, 0)
 
 
+def verify_layout(hwnd, ids):
+    """Check actual native control bounds, without collecting desktop images."""
+    user.GetWindowRect.argtypes = [wt.HWND, ct.POINTER(wt.RECT)]
+    outer = wt.RECT()
+    assert user.GetWindowRect(hwnd, ct.byref(outer))
+    seen = {}
+    for control in ids:
+        c = user.GetDlgItem(hwnd, control)
+        assert c and user.IsWindowVisible(c), control
+        r = wt.RECT()
+        assert user.GetWindowRect(c, ct.byref(r))
+        assert outer.left <= r.left < r.right <= outer.right, control
+        assert outer.top <= r.top < r.bottom <= outer.bottom, control
+        for other, a in seen.items():
+            assert (r.left >= a.right or r.right <= a.left or r.top >= a.bottom or
+                    r.bottom <= a.top), (control, other)
+        seen[control] = r
+
+
 def menu_command(view, command):
     # Exercise the real popup and its keyboard selection on the CI desktop.
     post(user.GetDlgItem(view, 118), 0xF5)
@@ -195,11 +214,13 @@ def menu_command(view, command):
 def configure(view):
     form = wait_for("Settings", True)
     assert user.IsWindowVisible(user.GetDlgItem(form, 248))
+    verify_layout(form, [246, 248, 249, 250])
     click(form, 249)
     click(form, 240)
-    assert user.IsWindowVisible(user.GetDlgItem(form, 242))
+    verify_layout(form, [240, 241, 216, 225, 224, 242, 204, 205, 206, 208])
     assert not user.IsWindowVisible(user.GetDlgItem(form, 203))
     click(form, 241)
+    verify_layout(form, [201, 202, 203, 206, 207, 208, 209, 244, 246])
     print("First-run guide and settings navigation passed")
     options = wait_for("Settings", True)
     set_field(options, 201, "https://example.org/v1")
@@ -241,6 +262,7 @@ def triple_click(view, control):
 def verify_options(view):
     menu_command(view, 114)
     log = wait_for("Log", True)
+    verify_layout(log, range(301, 311))
     await_field(log, 301, "HTTP 429")
     history = text(log, 301)
     assert expected in history and "模拟翻译" in history and "已取消" in history
@@ -265,6 +287,7 @@ def verify_options(view):
     click(view, 112)
     options = wait_for("Settings", True)
     click(options, 216)
+    verify_layout(options, [216,217,218,219,220,221,222,223,253,254,255,207,206])
     set_field(options, 217, "3")
     click(options, 207)
     await_field(options, 210, "温度")
@@ -330,6 +353,7 @@ def verify_translation(view):
     await_field(view, 109, "模拟翻译 " + expected)
     assert received == ["Hello, ScreenTrans!", expected]
     assert "可能是英语" in instructions[-1]
+    verify_layout(view, [101,103,104,105,107,109,110,111,112,113,115,116,117,118,121,122])
     triple_click(view, 101)
     triple_click(view, 109)
     verify_editor(view)
@@ -397,6 +421,7 @@ def verify_vault(view, window):
     assert text(view, 101) == "已校对 · edited"
     click(view, 110)
     form = wait_for("Settings", True)
+    verify_layout(form, [208,210,226,230,233,234,239])
     set_field(form, 226, "wrong password")
     click(form, 230)
     await_field(form, 210, "无法解锁")
@@ -409,7 +434,9 @@ def verify_vault(view, window):
     click(view, 112)
     form = wait_for("Settings", True)
     click(form, 225)
+    verify_layout(form, [225,226,229,230,232,233,234,237,238,251,252])
     click(form, 251)
+    verify_layout(form, [226,227,228,231,233,234,235,236,238,256])
     def rotate():
         set_field(form, 226, password)
         set_field(form, 227, next_password)
@@ -506,6 +533,63 @@ def verify_move():
         finally:
             app.terminate()
             app.wait(timeout=5)
+
+
+
+def compare_ui():
+    """Time from mouse release until a complete, editable OCR result."""
+    import hashlib
+    import psutil
+    import shutil
+    import statistics
+    import tempfile
+
+    global app
+    ref = Path("bench/work/reference.exe")
+    assert hashlib.sha256(ref.read_bytes()).hexdigest() == "b08907bd8be2e3f257235ec3a2a137bfb63cfce2a6ad9c03ea395432bd2b31c6"
+    samples = {"v0.1.0": [], "candidate": []}
+    rss = {name: [] for name in samples}
+    with tempfile.TemporaryDirectory() as temp:
+        folder = Path(temp) / "portable"
+        shutil.copytree("dist/ScreenTrans", folder)
+        (folder / "hotkey.txt").write_text("Q")
+        for name in ["v0.1.0", "candidate", "candidate", "v0.1.0"]:
+            exe = folder / "screentrans.exe"
+            shutil.copyfile(ref if name == "v0.1.0" else Path("dist/ScreenTrans/screentrans.exe"), exe)
+            app = subprocess.Popen([str(exe)], cwd="bench/work")
+            try:
+                view = ready_preview()
+                window = wait_for("Select", False)
+                for iteration in range(12):
+                    fixture, (width, height) = show_fixture()
+                    post(window, 0x8001, 1, 0x202)
+                    wait_for("Select", True)
+                    user.DestroyWindow(fixture)
+                    user.SendMessageW(window, 0x201, 1, ((29 + height) << 16) | (39 + width))
+                    start = time.perf_counter()
+                    user.SendMessageW(window, 0x202, 0, (30 << 16) | 40)
+                    while text(view, 101) != expected:
+                        if time.perf_counter() - start > 15:
+                            raise RuntimeError("Unexpected OCR output: " + text(view, 103))
+                        time.sleep(.001)
+                    elapsed = (time.perf_counter() - start) * 1000
+                    if iteration >= 2:
+                        samples[name].append(elapsed)
+                        rss[name].append(psutil.Process(app.pid).memory_info().rss / 2**20)
+                    user.SendMessageW(view, 0x10, 0, 0)
+                    wait_for("Preview", False)
+            finally:
+                app.terminate()
+                app.wait(timeout=5)
+    for name, times in samples.items():
+        print(name, "samples", len(times), "median ms", round(statistics.median(times), 2),
+              "p95 ms", round(sorted(times)[18], 2), "median working set MiB",
+              round(statistics.median(rss[name]), 2))
+
+
+if "--compare" in os.sys.argv:
+    compare_ui()
+    raise SystemExit(0)
 
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), MockChat)

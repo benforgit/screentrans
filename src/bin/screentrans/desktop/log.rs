@@ -71,7 +71,7 @@ unsafe fn refresh(hwnd: HWND) {
         if s.paused {
             w!("已暂停记录 · 仅内存")
         } else {
-            w!("正在记录 · 仅内存 · 含原文及回复")
+            w!("记录中 · 含原文和回复")
         },
     );
     let body = if !s.text.is_empty() {
@@ -305,6 +305,7 @@ pub(super) unsafe fn toggle() {
             hInstance: instance,
             lpszClassName: class,
             lpfnWndProc: Some(procedure),
+            hIcon: ICON.get(),
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
